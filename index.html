@@ -358,10 +358,16 @@
             return `${y}-${m}-${d}`;
         }
 
+        function isFlipkartShadowfaxAwb(awb) {
+            const cleanAwb = String(awb || '').toUpperCase().replace(/(NYK|AJI|LI)$/, '').trim();
+            return /^SF\d{8,}N$/.test(cleanAwb);
+        }
+
         function getParentCourier(courierName) {
-            if (courierName.includes('E-Kart') || courierName.includes('Flipkart')) return 'E-Kart';
+            if (!courierName) return 'Buffer';
             if (courierName === 'Myntra Shadowfax') return 'Myntra Shadowfax'; 
             if (courierName.includes('Shadowfax')) return 'Shadowfax';
+            if (courierName.includes('E-Kart') || courierName.includes('Flipkart')) return 'E-Kart';
             if (courierName.includes('Myntra Logistics')) return 'Myntra Logistics';
             return courierName; 
         }
@@ -519,6 +525,7 @@
                 if (cleanAwb.startsWith('SRSC') || cleanAwb.startsWith('SRSP')) return { name: 'E-Kart (Wishlink)', class: 'badge-flipkart' };
                 if (cleanAwb.startsWith('AM') || cleanAwb.startsWith('AC')) return { name: 'ATS', class: 'badge-ats' };
                 if (cleanAwb.startsWith('MYSF')) return { name: 'Myntra Shadowfax', class: 'badge-myntra-shadowfax' }; 
+                if (isFlipkartShadowfaxAwb(cleanAwb)) return { name: 'Shadowfax', class: 'badge-shadowfax' };
                 if (cleanAwb.startsWith('SF')) return { name: 'Shadowfax', class: 'badge-shadowfax' };
                 if (cleanAwb.startsWith('VL')) return { name: 'Valmo', class: 'badge-valmo' };
                 if (cleanAwb.startsWith('MH')) return { name: 'ElasticRun', class: 'badge-elasticrun' };
@@ -543,19 +550,20 @@
         function verifyMarketplaceMatch(awb, marketplace) {
             const courierObj = detectCourier(awb);
             const courierName = courierObj.name;
+            const isFlipkartShadowfax = isFlipkartShadowfaxAwb(awb);
             
             if (courierName === 'BlueDart' && ['Meesho', 'Flipkart', 'Myntra', 'Amazon'].includes(marketplace)) return false;
             if (courierName === 'Valmo' && marketplace !== 'Meesho') return false;
             if (courierName === 'Delhivery' && ['Flipkart', 'Myntra', 'Amazon'].includes(marketplace)) return false;
             if (courierName === 'Xpressbees' && ['Flipkart', 'Myntra', 'Amazon'].includes(marketplace)) return false;
-            if (courierName === 'Shadowfax' && ['Amazon', 'Flipkart'].includes(marketplace)) return false;
+            if (courierName === 'Shadowfax' && (marketplace === 'Amazon' || (marketplace === 'Flipkart' && !isFlipkartShadowfax))) return false;
             if (courierName === 'ElasticRun' && marketplace !== 'Meesho') return false;
             
             if (courierName === 'ATS' && !['Amazon', 'Wishlink'].includes(marketplace)) return false;
             if (courierName.includes('Wishlink') && marketplace !== 'Wishlink') return false;
 
             const isMyntraSig = awb.startsWith('MY');
-            const isFlipkartSig = awb.startsWith('FMP'); 
+            const isFlipkartSig = awb.startsWith('FMP') || isFlipkartShadowfax; 
             const isValmoSig = awb.startsWith('VL');
             const isEkartWishlinkSig = awb.startsWith('SRSC') || awb.startsWith('SRSP');
             
@@ -610,7 +618,8 @@
                     }
 
                     if (!isShiprocketModeActive) {
-                        if (awb.startsWith('AJI') || awb.endsWith('AJI')) sellerSelect.value = 'Ajio';
+                        if (isFlipkartShadowfaxAwb(awb)) sellerSelect.value = 'Flipkart';
+                        else if (awb.startsWith('AJI') || awb.endsWith('AJI')) sellerSelect.value = 'Ajio';
                         else if (awb.startsWith('LM') || awb.endsWith('LI')) sellerSelect.value = 'LimeRoad';
                         else if (awb.startsWith('NK') || awb.endsWith('NYK')) sellerSelect.value = 'Nykaa';
                         else if (awb.startsWith('SRSC') || awb.startsWith('SRSP')) sellerSelect.value = 'Wishlink';
@@ -626,8 +635,8 @@
 
                     if (!verifyMarketplaceMatch(awb, finalSeller)) {
                         playSound('error');
-                        if (finalSeller === 'Flipkart' && !awb.startsWith('FMP')) {
-                            showMessage(`❌ COMPLIANCE ERROR: Flipkart shipments require an 'FMP' prefix.`, 'text-white bg-red-600 px-3 py-1 rounded shadow-md');
+                        if (finalSeller === 'Flipkart' && !awb.startsWith('FMP') && !isFlipkartShadowfaxAwb(awb)) {
+                            showMessage(`❌ COMPLIANCE ERROR: Flipkart shipments require an 'FMP' prefix or valid Flipkart Shadowfax AWB (SF...N).`, 'text-white bg-red-600 px-3 py-1 rounded shadow-md');
                         } else if (finalSeller === 'Myntra' && !awb.startsWith('MY')) {
                             showMessage(`❌ COMPLIANCE ERROR: Myntra shipments require an 'MY' prefix.`, 'text-white bg-red-600 px-3 py-1 rounded shadow-md');
                         } else if (finalSeller === 'Wishlink' && !(awb.startsWith('SRSC') || awb.startsWith('SRSP') || courierInfo.name === 'ATS')) {
@@ -799,6 +808,9 @@
                     ? `<span class="text-[10px] bg-amber-100 text-amber-700 font-bold px-2 py-0.5 rounded-full ml-2 animate-pulse border border-amber-200">⏳ Syncing</span>`
                     : `<span class="text-[10px] bg-green-50 text-green-700 font-bold px-2 py-0.5 rounded-full ml-2 border border-green-200">☁️ Synced</span>`;
 
+                const displayCourier = item.courier === 'Flipkart Shadowfax' ? 'Shadowfax' : item.courier;
+                const displayBadge = item.courier === 'Flipkart Shadowfax' ? 'badge-shadowfax' : (item.badgeClass || 'badge-buffer');
+
                 li.innerHTML = `
                     <div class="flex items-center space-x-4">
                         <span class="text-gray-400 font-mono text-xs font-semibold w-8">#${dataToRender.length - index}</span>
@@ -813,7 +825,7 @@
                     <div class="flex items-center">
                         ${item.isShiprocket ? '<span class="bg-gradient-to-r from-purple-500 to-fuchsia-500 text-white px-2 py-1 rounded-md text-[10px] font-bold mr-2 shadow-sm">🚀 SR</span>' : ''}
                         ${item.seller && item.seller !== 'N/A' ? `<span class="bg-gray-50 text-gray-600 px-2.5 py-1 rounded-md text-xs font-bold mr-3 border border-gray-200 shadow-sm">🛒 ${item.seller}</span>` : ''}
-                        <span class="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider shadow-sm ${item.badgeClass || 'badge-buffer'}">${item.courier}</span>
+                        <span class="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider shadow-sm ${displayBadge}">${displayCourier}</span>
                     </div>`;
                 listEl.appendChild(li);
             });
@@ -831,11 +843,6 @@
             const todayStr = getLocalDateKey();
             const todaysItems = allItems.filter(i => i.dateKey === todayStr);
 
-            if (todaysItems.length === 0) {
-                statsEl.innerHTML = `<p class="text-gray-400 text-sm italic py-2">No data available for today.</p>`;
-                return;
-            }
-
             let groups = {};
             let bufferAWBs = [];
 
@@ -848,6 +855,8 @@
                 { name: 'Xpressbees', badge: 'badge-xpressbees' },
                 { name: 'BlueDart', badge: 'badge-bluedart' },
                 { name: 'ATS', badge: 'badge-ats' },
+                { name: 'Valmo', badge: 'badge-valmo' },
+                { name: 'ElasticRun', badge: 'badge-elasticrun' },
                 { name: 'Shiprocket', badge: 'badge-shiprocket' }
             ];
 
@@ -878,7 +887,9 @@
                     }
                     groups[parent].subBreakdown[cName].total++;
 
-                    let sName = (i.seller && i.seller !== 'Shiprocket' && i.seller !== 'N/A') ? i.seller : 'Other';
+                    let sName = (i.seller && i.seller !== 'Shiprocket' && i.seller !== 'N/A')
+                        ? i.seller
+                        : (isFlipkartShadowfaxAwb(i.awb) || i.courier === 'Flipkart Shadowfax' ? 'Flipkart' : 'Other');
                     if (!groups[parent].subBreakdown[cName].sellers[sName]) {
                         groups[parent].subBreakdown[cName].sellers[sName] = 0;
                     }
@@ -892,7 +903,9 @@
                     
                     groups[parent].total++;
                     
-                    let seller = (i.seller && i.seller !== 'N/A') ? i.seller : 'Other';
+                    let seller = (isFlipkartShadowfaxAwb(i.awb) || i.courier === 'Flipkart Shadowfax')
+                        ? 'Flipkart'
+                        : ((i.seller && i.seller !== 'N/A') ? i.seller : 'Other');
                     if (!groups[parent].subBreakdown[seller]) {
                         groups[parent].subBreakdown[seller] = 0;
                     }
@@ -1166,7 +1179,9 @@
                 }
 
                 if (record) {
-                    content.innerHTML = `<p><strong>Trace Status:</strong> <span class="text-green-600 font-bold">Located in ${foundIn}</span></p><p><strong>AWB Identifier:</strong> <span class="font-mono font-bold text-gray-800">${record.awb}</span></p><p><strong>Platform/Seller:</strong> ${record.seller}</p><p><strong>Logistics Partner:</strong> <span class="px-2 py-0.5 rounded text-xs font-bold ${record.badgeClass}">${record.courier}</span></p><p><strong>Timestamp:</strong> ${record.date} at ${record.time}</p>`;
+                    const displayCourier = record.courier === 'Flipkart Shadowfax' ? 'Shadowfax' : record.courier;
+                    const displayBadge = record.courier === 'Flipkart Shadowfax' ? 'badge-shadowfax' : record.badgeClass;
+                    content.innerHTML = `<p><strong>Trace Status:</strong> <span class="text-green-600 font-bold">Located in ${foundIn}</span></p><p><strong>AWB Identifier:</strong> <span class="font-mono font-bold text-gray-800">${record.awb}</span></p><p><strong>Platform/Seller:</strong> ${record.seller}</p><p><strong>Logistics Partner:</strong> <span class="px-2 py-0.5 rounded text-xs font-bold ${displayBadge}">${displayCourier}</span></p><p><strong>Timestamp:</strong> ${record.date} at ${record.time}</p>`;
                 } else {
                     content.innerHTML = `<p class="text-red-500 font-semibold">❌ NO MATCH FOUND: The queried AWB "${query}" does not exist in the database.</p>`;
                 }

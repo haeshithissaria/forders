@@ -1,3 +1,15 @@
+
+
+
+
+Harshit Hissaria
+Pro
+
+
+index-v2
+
+Export
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -140,6 +152,13 @@
             to { opacity: 1; transform: scale(1); }
         }
         .cancel-pop { animation: cancelPop 0.18s ease-out; }
+        .mode-shiprocket #manual-mode-pill.bg-amber-100 {
+            background-color: rgba(245, 158, 11, 0.25) !important;
+            border-color: #f59e0b !important;
+        }
+        .mode-shiprocket #manual-mode-pill.bg-amber-100 #manual-mode-text {
+            color: #fde68a !important;
+        }
     </style>
 </head>
 <body class="mode-outward min-h-screen flex flex-col">
@@ -232,13 +251,14 @@
                     </select>
                 </div>
                 
-                <div class="flex items-center justify-between mb-2">
-                    <label class="block text-sm font-bold text-gray-700 transition-all duration-200">Scan AWB</label>
-                    <span class="text-[11px] font-bold text-red-600 bg-red-50 border border-red-200 px-2.5 py-0.5 rounded-full">🔒 Scanner Only (No Typing)</span>
+                <div class="flex items-center justify-between gap-2 mb-2">
+                    <label id="awb-mode-label" class="block text-sm font-bold text-gray-700 transition-all duration-200">📷 Scanner Only (No Typing)</label>
+                    <label id="manual-mode-pill" class="inline-flex items-center gap-1.5 cursor-pointer select-none bg-gray-100 hover:bg-gray-200 px-2.5 py-1 rounded-lg border border-gray-300 transition-all duration-200" title="Manual typing allow karne ke liye tick karein (scan ke baad auto Scanner Only ho jayega)">
+                        <input type="checkbox" id="manual-mode-checkbox" class="w-4 h-4 accent-orange-600 cursor-pointer rounded">
+                        <span id="manual-mode-text" class="text-xs font-bold text-gray-700">⌨️ Manual</span>
+                    </label>
                 </div>
-                <input type="text" id="awb-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" inputmode="none" placeholder="Scan barcode only..." 
-                    onpaste="return false;" ondrop="return false;" oncontextmenu="return false;"
-                    oninput="this.value = this.value.replace(/[^a-zA-Z0-9|]/g, '')"
+                <input type="text" id="awb-input" autocomplete="off" placeholder="📷 Ready to scan (Scanner Only)..." 
                     class="w-full text-2xl p-4 border-2 theme-border rounded-lg theme-glow outline-none transition-all duration-200 uppercase font-mono shadow-inner disabled:bg-gray-200 disabled:cursor-not-allowed">
                 
                 <p id="scan-message" class="mt-3 text-sm font-medium h-5 transition-all duration-200"></p>
@@ -641,7 +661,7 @@
             if (snapshot.val() === true) {
                 updateSyncStatusUI();
                 awbInput.disabled = false;
-                awbInput.placeholder = "Scan barcode only...";
+                updateManualModeUI();
                 awbInput.focus();
                 scanMessage.innerText = ""; 
             } else {
@@ -761,72 +781,98 @@
             return true;
         }
 
-        // ---- SCANNER-ONLY GUARD (Blocks manual keyboard typing, paste, drag-drop, autofill) ----
-        const SCAN_MAX_SINGLE_GAP_MS = 140; // Max allowed gap between two barcode characters
-        const SCAN_MAX_AVG_GAP_MS = 75;     // Max allowed average gap per character
-        const SCAN_MAX_ENTER_GAP_MS = 220;  // Max allowed gap before scanner sends Enter
-        const SCAN_IDLE_CLEAR_MS = 280;     // Auto-clear if typing pauses mid-entry
+        // ---- SCANNER ONLY (BY DEFAULT) + MANUAL ENTRY CHECKBOX ----
+        // Default: Scanner Only (manual typing & paste blocked).
+        // Tick "Manual" checkbox -> manual typing/paste allowed for entry.
+        // Submit (Enter) ke baad automatically wapas Scanner Only mode active ho jata hai.
+        const manualModeCheckbox = document.getElementById('manual-mode-checkbox');
+        const manualModePill = document.getElementById('manual-mode-pill');
+        const manualModeText = document.getElementById('manual-mode-text');
+        const awbModeLabel = document.getElementById('awb-mode-label');
 
-        let scanKeyTimes = [];
-        let scanManualFlag = false;
+        let isManualMode = false;
+        let scanCharTimes = [];
         let scanIdleTimer = null;
+        let hardwareBulkScan = false;
+        let lastTypingBlockTime = 0;
 
-        function resetScanBuffer() {
-            scanKeyTimes = [];
-            scanManualFlag = false;
+        const SCANNER_MAX_CHAR_GAP_MS = 130;     // Max gap between 2 scanner characters
+        const SCANNER_MAX_AVG_GAP_MS = 75;       // Max average ms per character for scanner
+        const SCANNER_IDLE_CLEAR_MS = 240;       // Clear if human pauses mid-typing
+
+        function resetScanTiming() {
+            scanCharTimes = [];
+            hardwareBulkScan = false;
             if (scanIdleTimer) {
                 clearTimeout(scanIdleTimer);
                 scanIdleTimer = null;
             }
         }
 
-        function blockManualEntry(reasonMsg) {
-            resetScanBuffer();
-            awbInput.value = '';
-            awbInput.focus();
-            playSound('error');
-            showMessage(
-                reasonMsg || '🚫 MANUAL TYPING BLOCKED: Please scan the barcode using a barcode scanner only.',
-                'text-white bg-red-600 px-3 py-1 rounded shadow-md'
-            );
+        function updateManualModeUI() {
+            if (manualModeCheckbox) manualModeCheckbox.checked = isManualMode;
+            if (isManualMode) {
+                if (awbModeLabel) awbModeLabel.innerText = '⌨️ Manual Typing Enabled';
+                if (manualModePill) manualModePill.className = 'inline-flex items-center gap-1.5 cursor-pointer select-none bg-amber-100 px-2.5 py-1 rounded-lg border-2 border-amber-500 shadow-sm transition-all duration-200';
+                if (manualModeText) manualModeText.className = 'text-xs font-black text-amber-900';
+                if (!awbInput.disabled) awbInput.placeholder = '⌨️ Type or paste AWB & press Enter...';
+            } else {
+                if (awbModeLabel) awbModeLabel.innerText = '📷 Scanner Only (No Typing)';
+                if (manualModePill) manualModePill.className = 'inline-flex items-center gap-1.5 cursor-pointer select-none bg-gray-100 hover:bg-gray-200 px-2.5 py-1 rounded-lg border border-gray-300 transition-all duration-200';
+                if (manualModeText) manualModeText.className = 'text-xs font-bold text-gray-700';
+                if (!awbInput.disabled) awbInput.placeholder = '📷 Ready to scan (Scanner Only)...';
+            }
         }
 
+        function setManualMode(enabled) {
+            isManualMode = Boolean(enabled);
+            resetScanTiming();
+            updateManualModeUI();
+        }
+
+        function blockManualInput(reasonMsg) {
+            resetScanTiming();
+            awbInput.value = '';
+            const now = Date.now();
+            if (now - lastTypingBlockTime > 650) {
+                lastTypingBlockTime = now;
+                playSound('error');
+            }
+            showMessage(
+                reasonMsg || '🚫 SCANNER ONLY: Manual typing band hai! Type karne ke liye "⌨️ Manual" tick karein.',
+                'text-white bg-red-600 px-3 py-1 rounded shadow-md'
+            );
+            awbInput.focus();
+        }
+
+        if (manualModeCheckbox) {
+            manualModeCheckbox.addEventListener('change', function() {
+                setManualMode(this.checked);
+                awbInput.value = '';
+                scanMessage.innerText = '';
+                scanMessage.className = 'mt-3 text-sm font-medium h-5';
+                awbInput.focus();
+            });
+        }
+
+        // Block paste & drag-drop in Scanner Only mode
         awbInput.addEventListener('paste', function(e) {
-            e.preventDefault();
-            blockManualEntry('🚫 PASTE BLOCKED: Copy-paste is disabled. Use barcode scanner only.');
+            if (!isManualMode) {
+                e.preventDefault();
+                blockManualInput('🚫 SCANNER ONLY: Paste band hai! Manual entry ke liye "⌨️ Manual" tick karein.');
+            }
         });
 
         awbInput.addEventListener('drop', function(e) {
-            e.preventDefault();
-            blockManualEntry('🚫 DROP BLOCKED: Drag & drop is disabled. Use barcode scanner only.');
-        });
-
-        awbInput.addEventListener('beforeinput', function(e) {
-            const blockedTypes = ['insertFromPaste', 'insertFromDrop', 'insertFromYank', 'insertReplacementText', 'deleteContentBackward', 'deleteContentForward'];
-            if (e.inputType && blockedTypes.includes(e.inputType)) {
+            if (!isManualMode) {
                 e.preventDefault();
-                blockManualEntry('🚫 MANUAL EDIT BLOCKED: Please scan the barcode using a scanner only.');
+                blockManualInput('🚫 SCANNER ONLY: Drop band hai! Manual entry ke liye "⌨️ Manual" tick karein.');
             }
         });
 
+        // Track hardware scanner keystroke cadence vs slow human typing
         awbInput.addEventListener('keydown', function(e) {
-            // Allow modifier keys sent by scanner (e.g., Shift for uppercase / '|')
-            if (e.key === 'Shift' || e.key === 'CapsLock') return;
-
-            // Block Ctrl/Cmd shortcuts like Ctrl+V, Ctrl+A, Ctrl+X and editing keys
-            if (e.ctrlKey || e.metaKey || e.altKey) {
-                e.preventDefault();
-                blockManualEntry('🚫 SHORTCUT BLOCKED: Manual paste/edit is disabled. Use barcode scanner only.');
-                return;
-            }
-
-            if (['Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Insert'].includes(e.key)) {
-                e.preventDefault();
-                if (this.value.length > 0) {
-                    blockManualEntry('🚫 MANUAL EDIT BLOCKED: Please scan the barcode using a scanner only.');
-                }
-                return;
-            }
+            if (isManualMode) return;
 
             if (e.key === 'Enter') {
                 if (scanIdleTimer) {
@@ -836,79 +882,120 @@
                 return;
             }
 
-            // Block holding down a key (keyboard auto-repeat)
-            if (e.repeat) {
-                e.preventDefault();
-                blockManualEntry('🚫 MANUAL TYPING BLOCKED: Key hold detected. Use barcode scanner only.');
+            if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Tab'].includes(e.key)) {
                 return;
             }
 
-            // Printable barcode character
+            if (e.ctrlKey || e.metaKey) {
+                e.preventDefault();
+                blockManualInput();
+                return;
+            }
+
+            if (e.key === 'Backspace' || e.key === 'Delete') {
+                e.preventDefault();
+                blockManualInput();
+                return;
+            }
+
             if (e.key.length === 1) {
                 const now = performance.now();
-                if (scanKeyTimes.length > 0) {
-                    const gap = now - scanKeyTimes[scanKeyTimes.length - 1];
-                    if (gap > SCAN_MAX_SINGLE_GAP_MS) {
-                        scanManualFlag = true;
+                if (scanCharTimes.length > 0) {
+                    const gap = now - scanCharTimes[scanCharTimes.length - 1];
+                    if (gap > SCANNER_MAX_CHAR_GAP_MS) {
                         e.preventDefault();
-                        blockManualEntry();
+                        blockManualInput();
                         return;
                     }
                 }
-                scanKeyTimes.push(now);
+                scanCharTimes.push(now);
 
                 if (scanIdleTimer) clearTimeout(scanIdleTimer);
                 scanIdleTimer = setTimeout(() => {
-                    if (awbInput.value.length > 0) {
-                        blockManualEntry();
-                    } else {
-                        resetScanBuffer();
+                    if (!isManualMode && awbInput.value.length > 0) {
+                        blockManualInput();
                     }
-                }, SCAN_IDLE_CLEAR_MS);
+                }, SCANNER_IDLE_CLEAR_MS);
             }
         });
 
-        // Catch autofill, voice input, or mobile keyboard injection that skips keydown
-        awbInput.addEventListener('input', function() {
-            if (this.value.length > 0 && scanKeyTimes.length === 0 && (!sendAnyway || this.value !== sendAnyway)) {
-                blockManualEntry('🚫 MANUAL INPUT BLOCKED: Please scan using a barcode scanner only.');
+        // Clean characters & detect paste/autofill or PDA hardware bulk wedge
+        awbInput.addEventListener('input', function(e) {
+            const cleaned = this.value.replace(/[^a-zA-Z0-9|]/g, '');
+            if (this.value !== cleaned) this.value = cleaned;
+
+            if (isManualMode) return;
+
+            const inputType = e && e.inputType ? e.inputType : '';
+            if (inputType === 'insertFromPaste' || inputType === 'insertFromDrop') {
+                blockManualInput('🚫 SCANNER ONLY: Paste band hai! Manual entry ke liye "⌨️ Manual" tick karein.');
+                return;
+            }
+
+            // Support handheld PDA scanners that inject an entire barcode in one insertText burst
+            if (inputType === 'insertText' && e.data && e.data.length >= 8 && scanCharTimes.length === 0) {
+                hardwareBulkScan = true;
+                if (scanIdleTimer) clearTimeout(scanIdleTimer);
+                scanIdleTimer = setTimeout(() => {
+                    if (!isManualMode && awbInput.value.length > 0) {
+                        blockManualInput();
+                    }
+                }, SCANNER_IDLE_CLEAR_MS);
             }
         });
+
+        updateManualModeUI();
 
         awbInput.addEventListener('keypress', function(e) {
             if (e.key === 'Enter') {
+                if (scanIdleTimer) {
+                    clearTimeout(scanIdleTimer);
+                    scanIdleTimer = null;
+                }
+
                 scanMessage.innerText = '';
                 scanMessage.className = "mt-3 text-sm font-medium h-5";
                 if (!cancelAlert.classList.contains('hidden')) hideCancelledAlert();
 
                 let awb = this.value.toUpperCase().split('|')[0].replace(/[^A-Z0-9]/g, "").trim();
-                const isProgrammaticOverride = Boolean(sendAnyway && sendAnyway === awb);
-
                 if (awb === '') {
-                    resetScanBuffer();
+                    resetScanTiming();
                     return;
                 }
 
-                // Verify input came from a rapid hardware barcode scanner (unless programmatic "It has to go anyway" override)
-                if (!isProgrammaticOverride) {
-                    const now = performance.now();
-                    const keyCount = scanKeyTimes.length;
-                    const firstTime = keyCount > 0 ? scanKeyTimes[0] : 0;
-                    const lastTime = keyCount > 0 ? scanKeyTimes[keyCount - 1] : 0;
-                    const avgGap = keyCount > 1 ? (lastTime - firstTime) / (keyCount - 1) : Infinity;
-                    const enterGap = keyCount > 0 ? (now - lastTime) : Infinity;
+                const isOverrideResubmit = Boolean(sendAnyway && sendAnyway === awb);
 
-                    if (
-                        scanManualFlag ||
-                        keyCount < 8 ||
-                        avgGap > SCAN_MAX_AVG_GAP_MS ||
-                        enterGap > SCAN_MAX_ENTER_GAP_MS
-                    ) {
-                        blockManualEntry();
+                // Enforce Scanner Only validation when Manual checkbox is NOT ticked
+                if (!isManualMode && !isOverrideResubmit) {
+                    const enterNow = performance.now();
+                    let isValidHardwareScan = false;
+
+                    if (hardwareBulkScan) {
+                        isValidHardwareScan = true;
+                    } else if (scanCharTimes.length >= 4) {
+                        const firstT = scanCharTimes[0];
+                        const lastT = scanCharTimes[scanCharTimes.length - 1];
+                        const avgGap = (lastT - firstT) / Math.max(1, scanCharTimes.length - 1);
+                        const tailGap = enterNow - lastT;
+                        if (avgGap <= SCANNER_MAX_AVG_GAP_MS && tailGap <= SCANNER_IDLE_CLEAR_MS) {
+                            isValidHardwareScan = true;
+                        }
+                    }
+
+                    resetScanTiming();
+
+                    if (!isValidHardwareScan) {
+                        blockManualInput();
                         return;
                     }
+                } else {
+                    // Manual mode tha (ya override) -> submit hote hi auto wapas Scanner Only par aa jaye
+                    if (isManualMode) {
+                        setManualMode(false);
+                    } else {
+                        resetScanTiming();
+                    }
                 }
-                resetScanBuffer();
                 
                 if (awb.startsWith('SWLOMS') || awb.startsWith('MPP') || awb.startsWith('EPTS') || 
                     awb.startsWith('ANNAP') || awb.startsWith('E8') || awb.startsWith('B3') || 

@@ -803,12 +803,12 @@
                 if (awbModeLabel) awbModeLabel.innerText = '⌨️ Manual Typing Enabled';
                 if (manualModePill) manualModePill.className = 'inline-flex items-center gap-1.5 cursor-pointer select-none bg-amber-100 px-2.5 py-1 rounded-lg border-2 border-amber-500 shadow-sm transition-all duration-200';
                 if (manualModeText) manualModeText.className = 'text-xs font-black text-amber-900';
-                if (!awbInput.disabled) awbInput.placeholder = '⌨️ Type or paste AWB & press Enter...';
+                if (!awbInput.disabled) awbInput.placeholder = 'Type or paste AWB & press Enter...';
             } else {
                 if (awbModeLabel) awbModeLabel.innerText = '📷 Scanner Only (No Typing)';
                 if (manualModePill) manualModePill.className = 'inline-flex items-center gap-1.5 cursor-pointer select-none bg-gray-100 hover:bg-gray-200 px-2.5 py-1 rounded-lg border border-gray-300 transition-all duration-200';
                 if (manualModeText) manualModeText.className = 'text-xs font-bold text-gray-700';
-                if (!awbInput.disabled) awbInput.placeholder = '📷 Ready to scan (Scanner Only)...';
+                if (!awbInput.disabled) awbInput.placeholder = 'Ready to scan (Scanner Only)...';
             }
         }
 

@@ -133,6 +133,13 @@
         .view-transition {
             animation: subtleFadeIn 0.15s ease-out forwards;
         }
+
+        /* Cancelled in OMSGuru: the keep-aside warning */
+        @keyframes cancelPop {
+            from { opacity: 0.4; transform: scale(0.92); }
+            to { opacity: 1; transform: scale(1); }
+        }
+        .cancel-pop { animation: cancelPop 0.18s ease-out; }
     </style>
 </head>
 <body class="mode-outward min-h-screen flex flex-col">
@@ -152,6 +159,17 @@
             </div>
         </div>
     </header>
+
+    <!-- SCANNED OUT, THEN CANCELLED: to be taken out before the courier comes -->
+    <section id="take-out" class="hidden w-full max-w-7xl mx-auto px-4 pt-4" role="status">
+        <div class="bg-red-600 text-white rounded-xl shadow-md p-4">
+            <div class="flex flex-wrap items-center gap-3 mb-3">
+                <div id="take-out-title" class="font-bold text-lg flex-1 min-w-0"></div>
+                <button type="button" id="take-out-copy" class="bg-white text-red-700 font-bold text-sm px-4 py-2 rounded-lg">Copy AWBs</button>
+            </div>
+            <ul id="take-out-list" class="space-y-2"></ul>
+        </div>
+    </section>
 
     <!-- VIEW 1: SCANNER DASHBOARD -->
     <main id="view-scanner" class="flex-grow max-w-7xl mx-auto px-4 py-8 w-full grid grid-cols-1 lg:grid-cols-3 gap-8 view-transition">
@@ -214,12 +232,17 @@
                     </select>
                 </div>
                 
-                <label class="block text-sm font-bold text-gray-700 mb-2 transition-all duration-200">Scan or Type AWB</label>
-                <input type="text" id="awb-input" autocomplete="off" placeholder="Ready to scan..." 
+                <div class="flex items-center justify-between mb-2">
+                    <label class="block text-sm font-bold text-gray-700 transition-all duration-200">Scan AWB</label>
+                    <span class="text-[11px] font-bold text-red-600 bg-red-50 border border-red-200 px-2.5 py-0.5 rounded-full">🔒 Scanner Only (No Typing)</span>
+                </div>
+                <input type="text" id="awb-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" inputmode="none" placeholder="Scan barcode only..." 
+                    onpaste="return false;" ondrop="return false;" oncontextmenu="return false;"
                     oninput="this.value = this.value.replace(/[^a-zA-Z0-9|]/g, '')"
                     class="w-full text-2xl p-4 border-2 theme-border rounded-lg theme-glow outline-none transition-all duration-200 uppercase font-mono shadow-inner disabled:bg-gray-200 disabled:cursor-not-allowed">
                 
                 <p id="scan-message" class="mt-3 text-sm font-medium h-5 transition-all duration-200"></p>
+                <button type="button" id="kept-aside" onclick="showKeptAside()" class="hidden mt-3 text-xs font-bold text-red-700 bg-red-50 border border-red-200 px-3 py-1 rounded-full">⛔ Cancelled, kept aside today: <span id="kept-aside-count">0</span></button>
             </div>
 
             <!-- Courier Aggregation & Controls -->
@@ -285,6 +308,24 @@
         </div>
     </main>
 
+    <!-- CANCELLED IN OMSGURU: shown when a parcel OMSGuru shows cancelled is scanned OUTWARD -->
+    <div id="cancel-alert" class="hidden fixed inset-0 z-50 items-center justify-center p-4" style="background: rgba(127, 29, 29, 0.85);" role="alertdialog" aria-modal="true" aria-labelledby="cancel-title">
+        <div class="cancel-pop bg-white text-gray-900 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden border-4 border-red-600">
+            <div class="bg-red-600 text-white text-center px-6 pt-5 pb-4">
+                <div class="text-5xl leading-none">⛔</div>
+                <div id="cancel-title" class="text-2xl font-black tracking-wide mt-2">CANCELLED: KEEP THIS PARCEL ASIDE</div>
+            </div>
+            <div class="px-6 py-5 text-center space-y-2">
+                <p id="cancel-awb" class="font-mono text-2xl font-bold break-all"></p>
+                <p id="cancel-what" class="text-gray-700"></p>
+                <p id="cancel-todo" class="font-bold text-red-700 text-lg"></p>
+                <button type="button" id="cancel-ok" class="w-full mt-3 bg-red-600 hover:bg-red-700 text-white font-bold text-lg py-3 rounded-xl">OK, kept aside</button>
+                <p class="text-xs text-gray-500">Scanning the next parcel also closes this.</p>
+                <button type="button" id="cancel-send" class="text-xs text-gray-400 underline">It has to go anyway</button>
+            </div>
+        </div>
+    </div>
+
     <!-- CORE LOGIC & FIREBASE INTEGRATION -->
     <script>
         const firebaseConfig = {
@@ -321,6 +362,145 @@
         const srLabelText = document.getElementById('sr-label-text');
 
         let globalAwbHistory = new Map();
+
+        // ---- Parcels OMSGuru shows cancelled. Berry Manager keeps this list up to date, every 10 minutes, at
+        // warehouse/cancelled/<AWB> = { s: OMSGuru status, a: account, o: order id, t: when listed }.
+        // Scanning one OUTWARD shows a red keep-aside warning and the scan is not logged. What was scanned out today and
+        // cancelled only afterwards stands in the red box on top, so it can be taken out before the courier comes.
+        let cancelledAwbs = {};
+        db.ref('warehouse/cancelled').on('value',
+            (snap) => { cancelledAwbs = snap.val() || {}; renderTakeOut(); },
+            (err) => console.warn('Cancelled list not available:', err && err.message));
+
+        function cancelledInfo(awb) {
+            const key = String(awb || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+            if (!key) return null;
+            return cancelledAwbs[key] || cancelledAwbs[key.replace(/(NYK|AJI|LI)$/, '')] || null;
+        }
+
+        const cancelAlert = document.getElementById('cancel-alert');
+
+        function keptAsideToday() {
+            try { return JSON.parse(localStorage.getItem('wh_kept_aside_' + getLocalDateKey()) || '[]'); }
+            catch (e) { return []; }
+        }
+
+        function renderKeptAside() {
+            const list = keptAsideToday();
+            const btn = document.getElementById('kept-aside');
+            document.getElementById('kept-aside-count').innerText = list.length;
+            btn.classList.toggle('hidden', list.length === 0);
+        }
+
+        window.showKeptAside = () => {
+            const list = keptAsideToday();
+            alert('Cancelled in OMSGuru, kept aside today (not logged):\n\n' +
+                  list.map((x) => x.awb + '  ' + x.time + (x.what ? '  ' + x.what : '')).join('\n'));
+            awbInput.focus();
+        };
+
+        function showCancelledAlert(awb, info, historicalRecord) {
+            const alreadyOut = historicalRecord && historicalRecord.mode === 'outward';
+            document.getElementById('cancel-awb').innerText = awb;
+            document.getElementById('cancel-what').innerText =
+                [info.a, info.o ? 'Order ' + info.o : '', 'OMSGuru: ' + (info.s || 'Cancelled')].filter(Boolean).join(' · ');
+            document.getElementById('cancel-todo').innerText = alreadyOut
+                ? `Already logged OUTWARD on ${historicalRecord.date} at ${historicalRecord.time}. Keep it aside and scan it INWARD.`
+                : 'NOT logged. Keep it aside and send it back to the warehouse.';
+            delete cancelSend.dataset.sure;
+            cancelSend.innerText = 'It has to go anyway';
+            cancelSend.classList.toggle('hidden', !!alreadyOut);
+            cancelAlert.classList.remove('hidden');
+            cancelAlert.classList.add('flex');
+            showMessage(`⛔ CANCELLED in OMSGuru: ${awb}. Keep it aside` + (alreadyOut ? ' and scan it INWARD.' : ' (not logged).'),
+                        'text-white bg-red-600 px-3 py-1 rounded shadow-md');
+            playSound('error');
+            setTimeout(() => playSound('error'), 350);
+            setTimeout(() => playSound('error'), 700);
+            if (!alreadyOut) {
+                const list = keptAsideToday();
+                if (!list.some((x) => x.awb === awb)) {
+                    list.push({ awb: awb, time: new Date().toLocaleTimeString(), what: info.a || '', status: info.s || '' });
+                    try { localStorage.setItem('wh_kept_aside_' + getLocalDateKey(), JSON.stringify(list)); } catch (e) {}
+                }
+                renderKeptAside();
+            }
+        }
+
+        function hideCancelledAlert() {
+            cancelAlert.classList.add('hidden');
+            cancelAlert.classList.remove('flex');
+            awbInput.focus();
+        }
+
+        document.getElementById('cancel-ok').addEventListener('click', hideCancelledAlert);
+
+        // the parcel has to go in spite of it: two clicks, and the record says so
+        let sendAnyway = '';
+        const cancelSend = document.getElementById('cancel-send');
+        cancelSend.addEventListener('click', () => {
+            if (!cancelSend.dataset.sure) {
+                cancelSend.dataset.sure = '1';
+                cancelSend.innerText = 'Click again: log it OUTWARD although it is cancelled';
+                return;
+            }
+            sendAnyway = document.getElementById('cancel-awb').innerText;
+            hideCancelledAlert();
+            awbInput.value = sendAnyway;
+            awbInput.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter' }));
+        });
+
+        // scanned out today, cancelled only afterwards: to be found before the courier takes it
+        const takeOutBox = document.getElementById('take-out');
+        let takeOutKnown = new Set();
+        const takeOutGoneKey = () => 'wh_take_out_gone_' + getLocalDateKey();
+
+        function takeOutGone() {
+            try { return JSON.parse(localStorage.getItem(takeOutGoneKey()) || '[]'); }
+            catch (e) { return []; }
+        }
+
+        function renderTakeOut() {
+            const todayStr = getLocalDateKey();
+            const gone = takeOutGone();
+            const rows = (firebaseData.outward || []).filter((i) => i.dateKey === todayStr && !i.cancelledSent && !gone.includes(i.awb) && cancelledInfo(i.awb))
+                .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+            takeOutBox.classList.toggle('hidden', rows.length === 0);
+            if (rows.some((i) => !takeOutKnown.has(i.awb)) && audioUnlocked) {
+                playSound('error');
+                setTimeout(() => playSound('error'), 350);
+            }
+            takeOutKnown = new Set(rows.map((i) => i.awb));
+            if (!rows.length) return;
+            document.getElementById('take-out-title').innerText = rows.length === 1
+                ? '⛔ 1 parcel was cancelled after it was scanned out. Take it out before the courier comes, then scan it INWARD.'
+                : `⛔ ${rows.length} parcels were cancelled after they were scanned out. Take them out before the courier comes, then scan them INWARD.`;
+            const list = document.getElementById('take-out-list');
+            list.innerHTML = '';
+            rows.forEach((i) => {
+                const li = document.createElement('li');
+                li.className = 'flex flex-wrap items-center gap-x-3 gap-y-1 bg-white text-gray-900 rounded-lg px-3 py-2';
+                const awb = document.createElement('span'); awb.className = 'font-mono font-bold text-lg'; awb.innerText = i.awb;
+                const what = document.createElement('span'); what.className = 'text-sm text-gray-600';
+                what.innerText = [i.courier, i.seller, 'scanned out at ' + i.time].filter(Boolean).join(' · ');
+                const btn = document.createElement('button'); btn.type = 'button';
+                btn.className = 'ml-auto text-xs font-bold text-gray-500 underline'; btn.innerText = 'The courier has it already';
+                btn.addEventListener('click', () => {
+                    try { localStorage.setItem(takeOutGoneKey(), JSON.stringify(takeOutGone().concat(i.awb))); } catch (e) {}
+                    renderTakeOut(); awbInput.focus();
+                });
+                li.append(awb, what, btn);
+                list.append(li);
+            });
+        }
+
+        document.getElementById('take-out-copy').addEventListener('click', async (e) => {
+            const text = Array.from(document.querySelectorAll('#take-out-list .font-mono')).map((x) => x.innerText).join('\n');
+            try { await navigator.clipboard.writeText(text); e.target.innerText = 'Copied'; }
+            catch (err) { window.prompt('Copy the AWBs:', text.replace(/\n/g, ' ')); }
+            setTimeout(() => { e.target.innerText = 'Copy AWBs'; }, 1500);
+            awbInput.focus();
+        });
 
         sellerSelect.addEventListener('change', function() {
             awbInput.focus();
@@ -461,7 +641,7 @@
             if (snapshot.val() === true) {
                 updateSyncStatusUI();
                 awbInput.disabled = false;
-                awbInput.placeholder = "Ready to scan...";
+                awbInput.placeholder = "Scan barcode only...";
                 awbInput.focus();
                 scanMessage.innerText = ""; 
             } else {
@@ -515,6 +695,7 @@
             renderList();
             renderStats();
             updateGlobalCounts();
+            renderTakeOut();
         }
 
         function detectCourier(awb) {
@@ -580,13 +761,154 @@
             return true;
         }
 
+        // ---- SCANNER-ONLY GUARD (Blocks manual keyboard typing, paste, drag-drop, autofill) ----
+        const SCAN_MAX_SINGLE_GAP_MS = 140; // Max allowed gap between two barcode characters
+        const SCAN_MAX_AVG_GAP_MS = 75;     // Max allowed average gap per character
+        const SCAN_MAX_ENTER_GAP_MS = 220;  // Max allowed gap before scanner sends Enter
+        const SCAN_IDLE_CLEAR_MS = 280;     // Auto-clear if typing pauses mid-entry
+
+        let scanKeyTimes = [];
+        let scanManualFlag = false;
+        let scanIdleTimer = null;
+
+        function resetScanBuffer() {
+            scanKeyTimes = [];
+            scanManualFlag = false;
+            if (scanIdleTimer) {
+                clearTimeout(scanIdleTimer);
+                scanIdleTimer = null;
+            }
+        }
+
+        function blockManualEntry(reasonMsg) {
+            resetScanBuffer();
+            awbInput.value = '';
+            awbInput.focus();
+            playSound('error');
+            showMessage(
+                reasonMsg || '🚫 MANUAL TYPING BLOCKED: Please scan the barcode using a barcode scanner only.',
+                'text-white bg-red-600 px-3 py-1 rounded shadow-md'
+            );
+        }
+
+        awbInput.addEventListener('paste', function(e) {
+            e.preventDefault();
+            blockManualEntry('🚫 PASTE BLOCKED: Copy-paste is disabled. Use barcode scanner only.');
+        });
+
+        awbInput.addEventListener('drop', function(e) {
+            e.preventDefault();
+            blockManualEntry('🚫 DROP BLOCKED: Drag & drop is disabled. Use barcode scanner only.');
+        });
+
+        awbInput.addEventListener('beforeinput', function(e) {
+            const blockedTypes = ['insertFromPaste', 'insertFromDrop', 'insertFromYank', 'insertReplacementText', 'deleteContentBackward', 'deleteContentForward'];
+            if (e.inputType && blockedTypes.includes(e.inputType)) {
+                e.preventDefault();
+                blockManualEntry('🚫 MANUAL EDIT BLOCKED: Please scan the barcode using a scanner only.');
+            }
+        });
+
+        awbInput.addEventListener('keydown', function(e) {
+            // Allow modifier keys sent by scanner (e.g., Shift for uppercase / '|')
+            if (e.key === 'Shift' || e.key === 'CapsLock') return;
+
+            // Block Ctrl/Cmd shortcuts like Ctrl+V, Ctrl+A, Ctrl+X and editing keys
+            if (e.ctrlKey || e.metaKey || e.altKey) {
+                e.preventDefault();
+                blockManualEntry('🚫 SHORTCUT BLOCKED: Manual paste/edit is disabled. Use barcode scanner only.');
+                return;
+            }
+
+            if (['Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Insert'].includes(e.key)) {
+                e.preventDefault();
+                if (this.value.length > 0) {
+                    blockManualEntry('🚫 MANUAL EDIT BLOCKED: Please scan the barcode using a scanner only.');
+                }
+                return;
+            }
+
+            if (e.key === 'Enter') {
+                if (scanIdleTimer) {
+                    clearTimeout(scanIdleTimer);
+                    scanIdleTimer = null;
+                }
+                return;
+            }
+
+            // Block holding down a key (keyboard auto-repeat)
+            if (e.repeat) {
+                e.preventDefault();
+                blockManualEntry('🚫 MANUAL TYPING BLOCKED: Key hold detected. Use barcode scanner only.');
+                return;
+            }
+
+            // Printable barcode character
+            if (e.key.length === 1) {
+                const now = performance.now();
+                if (scanKeyTimes.length > 0) {
+                    const gap = now - scanKeyTimes[scanKeyTimes.length - 1];
+                    if (gap > SCAN_MAX_SINGLE_GAP_MS) {
+                        scanManualFlag = true;
+                        e.preventDefault();
+                        blockManualEntry();
+                        return;
+                    }
+                }
+                scanKeyTimes.push(now);
+
+                if (scanIdleTimer) clearTimeout(scanIdleTimer);
+                scanIdleTimer = setTimeout(() => {
+                    if (awbInput.value.length > 0) {
+                        blockManualEntry();
+                    } else {
+                        resetScanBuffer();
+                    }
+                }, SCAN_IDLE_CLEAR_MS);
+            }
+        });
+
+        // Catch autofill, voice input, or mobile keyboard injection that skips keydown
+        awbInput.addEventListener('input', function() {
+            if (this.value.length > 0 && scanKeyTimes.length === 0 && (!sendAnyway || this.value !== sendAnyway)) {
+                blockManualEntry('🚫 MANUAL INPUT BLOCKED: Please scan using a barcode scanner only.');
+            }
+        });
+
         awbInput.addEventListener('keypress', function(e) {
             if (e.key === 'Enter') {
                 scanMessage.innerText = '';
                 scanMessage.className = "mt-3 text-sm font-medium h-5";
+                if (!cancelAlert.classList.contains('hidden')) hideCancelledAlert();
 
                 let awb = this.value.toUpperCase().split('|')[0].replace(/[^A-Z0-9]/g, "").trim();
-                if (awb === '') return;
+                const isProgrammaticOverride = Boolean(sendAnyway && sendAnyway === awb);
+
+                if (awb === '') {
+                    resetScanBuffer();
+                    return;
+                }
+
+                // Verify input came from a rapid hardware barcode scanner (unless programmatic "It has to go anyway" override)
+                if (!isProgrammaticOverride) {
+                    const now = performance.now();
+                    const keyCount = scanKeyTimes.length;
+                    const firstTime = keyCount > 0 ? scanKeyTimes[0] : 0;
+                    const lastTime = keyCount > 0 ? scanKeyTimes[keyCount - 1] : 0;
+                    const avgGap = keyCount > 1 ? (lastTime - firstTime) / (keyCount - 1) : Infinity;
+                    const enterGap = keyCount > 0 ? (now - lastTime) : Infinity;
+
+                    if (
+                        scanManualFlag ||
+                        keyCount < 8 ||
+                        avgGap > SCAN_MAX_AVG_GAP_MS ||
+                        enterGap > SCAN_MAX_ENTER_GAP_MS
+                    ) {
+                        blockManualEntry();
+                        return;
+                    }
+                }
+                resetScanBuffer();
                 
                 if (awb.startsWith('SWLOMS') || awb.startsWith('MPP') || awb.startsWith('EPTS') || 
                     awb.startsWith('ANNAP') || awb.startsWith('E8') || awb.startsWith('B3') || 
@@ -606,6 +928,12 @@
                 const historicalRecord = globalAwbHistory.get(awb);
 
                 if (currentMode === 'outward') {
+
+                    const cancelled = sendAnyway === awb ? null : cancelledInfo(awb);
+                    if (cancelled) {
+                        showCancelledAlert(awb, cancelled, historicalRecord);
+                        this.value = ''; this.focus(); return;
+                    }
                     
                     let parentCourier = getParentCourier(courierInfo.name);
 
@@ -722,6 +1050,8 @@
                 badgeClass: courierInfo.class,
                 isShiprocket: isShiprocketModeActive
             };
+            if (sendAnyway === awb) newItem.cancelledSent = true;
+            sendAnyway = '';
 
             globalAwbHistory.set(awb, { ...newItem, mode: currentMode });
 
@@ -1185,6 +1515,14 @@
                 } else {
                     content.innerHTML = `<p class="text-red-500 font-semibold">❌ NO MATCH FOUND: The queried AWB "${query}" does not exist in the database.</p>`;
                 }
+                const cancelledNow = cancelledInfo(query);
+                if (cancelledNow) {
+                    const line = document.createElement('p');
+                    line.className = 'mt-2 font-bold text-white bg-red-600 px-3 py-1 rounded';
+                    line.innerText = '⛔ OMSGuru shows this parcel cancelled (' + (cancelledNow.s || 'Cancelled') + ')' +
+                        (cancelledNow.a ? ', ' + cancelledNow.a : '') + (cancelledNow.o ? ', order ' + cancelledNow.o : '') + '. Keep it aside.';
+                    content.prepend(line);
+                }
             } catch (error) {
                 console.error("Database query failed:", error);
                 content.innerHTML = `<p class="text-red-500 font-semibold">❌ FATAL ERROR: Network request failed during lookup operations.</p>`;
@@ -1282,6 +1620,7 @@
             startDateInput.value = getLocalDateKey(fifteenDaysAgo);
 
             cleanupOldDatabaseRecords();
+            renderKeptAside();
         };
     </script>
 </body>

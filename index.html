@@ -23,7 +23,7 @@
         .mode-shiprocket { 
             --primary: #a855f7; 
             --primary-hover: #d946ef; 
-            --bg-accent: #1e1b4b; /* Deep Dark Indigo */
+            --bg-accent: #1e1b4b;
             --ring-glow: rgba(168, 85, 247, 0.6); 
             background: radial-gradient(circle at 50% 0%, #3b0764 0%, #000000 80%);
             background-attachment: fixed;
@@ -103,9 +103,7 @@
             50% { transform: scale(1.05); }
             100% { transform: scale(1); }
         }
-        .animate-pop {
-            animation: popScale 0.15s cubic-bezier(0.175, 0.885, 0.32, 1.275);
-        }
+        .animate-pop { animation: popScale 0.15s cubic-bezier(0.175, 0.885, 0.32, 1.275); }
 
         @keyframes scanGlow {
             0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.4); }
@@ -130,11 +128,8 @@
             from { opacity: 0; transform: translateY(5px); }
             to { opacity: 1; transform: translateY(0); }
         }
-        .view-transition {
-            animation: subtleFadeIn 0.15s ease-out forwards;
-        }
+        .view-transition { animation: subtleFadeIn 0.15s ease-out forwards; }
 
-        /* Cancelled in OMSGuru: the keep-aside warning */
         @keyframes cancelPop {
             from { opacity: 0.4; transform: scale(0.92); }
             to { opacity: 1; transform: scale(1); }
@@ -280,7 +275,12 @@
     <!-- VIEW 2: REPORTS & ANALYTICS -->
     <main id="view-reports" class="flex-grow max-w-7xl mx-auto px-4 py-8 w-full hidden space-y-6">
         <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-8 transition-all duration-200">
-            <h2 class="text-2xl font-bold text-gray-800 mb-6 border-b pb-4">📊 Analytics & Reporting Dashboard</h2>
+            <div class="flex flex-wrap items-center justify-between gap-4 mb-6 border-b pb-4">
+                <h2 class="text-2xl font-bold text-gray-800">📊 Analytics & Reporting Dashboard</h2>
+                <button type="button" onclick="forceResyncCache(this)" class="text-xs font-bold bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-lg border border-gray-200 transition-all">
+                    🔄 Force Refresh 15-Day Cache
+                </button>
+            </div>
             
             <div class="mb-8 bg-gray-50 p-6 rounded-xl border border-gray-200 hover:shadow-md transition-shadow duration-200">
                 <h3 class="text-lg font-bold text-gray-700 mb-3">🔍 Universal AWB Lookup</h3>
@@ -322,7 +322,7 @@
         </div>
     </div>
 
-    <!-- CORE LOGIC & FIREBASE INTEGRATION -->
+    <!-- CORE LOGIC & BANDWIDTH-OPTIMIZED FIREBASE INTEGRATION -->
     <script>
         const firebaseConfig = {
             apiKey: "AIzaSyDMCPEiwQX6v7zzUfrYKwdN2mL7OzlGvjc",
@@ -337,14 +337,20 @@
         firebase.initializeApp(firebaseConfig);
         const db = firebase.database();
 
-        let currentMode = 'outward'; 
-        let firebaseData = { outward: [], inward: [] };
+        const RETENTION_DAYS = 15;
+        let currentMode = 'outward';
+        let firebaseData = { outward: [], inward: [] }; // Always sorted descending by timestamp
+        let dayStore = { outward: {}, inward: {} };     // dayStore[mode][dateKey] = normalized items[]
+        let todayCourierStore = { outward: {}, inward: {} };
+        let activeTodayKey = null;
+        let activeTodayRefs = [];
+        let historicalSyncDone = false;
+
         let currentDisplayLimit = 100;
         let pendingFirebaseWrites = new Set();
-        
-        let sessionCountOutward = parseInt(localStorage.getItem('wh_session_outward') || '0');
-        let sessionCountInward = parseInt(localStorage.getItem('wh_session_inward') || '0');
 
+        let sessionCountOutward = parseInt(localStorage.getItem('wh_session_outward') || '0', 10);
+        let sessionCountInward = parseInt(localStorage.getItem('wh_session_inward') || '0', 10);
         let isShiprocketModeActive = false;
 
         const awbInput = document.getElementById('awb-input');
@@ -353,20 +359,159 @@
         const syncStatusEl = document.getElementById('sync-status');
         const sessionCountEl = document.getElementById('session-count');
         const currentModeLabel = document.getElementById('current-mode-label');
-        
         const srContainer = document.getElementById('shiprocket-toggle-container');
         const srLabelText = document.getElementById('sr-label-text');
 
         let globalAwbHistory = new Map();
 
-        // ---- Parcels OMSGuru shows cancelled. Berry Manager keeps this list up to date, every 10 minutes, at
-        // warehouse/cancelled/<AWB> = { s: OMSGuru status, a: account, o: order id, t: when listed }.
-        // Scanning one OUTWARD shows a red keep-aside warning and the scan is not logged. What was scanned out today and
-        // cancelled only afterwards stands in the red box on top, so it can be taken out before the courier comes.
+        // ---------------- DATE HELPERS ----------------
+        function getLocalDateKey(dateObj = new Date()) {
+            const y = dateObj.getFullYear();
+            const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+            const d = String(dateObj.getDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
+        }
+
+        function getDateKeyOffset(daysOffset) {
+            const d = new Date();
+            d.setDate(d.getDate() + daysOffset);
+            return getLocalDateKey(d);
+        }
+
+        // ---------------- INDEXEDDB DAY-LEVEL CACHE ----------------
+        // Finalized past days (< today) are cached once so page reloads cost 0 Firebase bytes for history.
+        const IDB_NAME = 'berrylicious_wh_cache_v1';
+        const IDB_STORE = 'daily_records';
+        let idbPromise = null;
+
+        function openCacheDB() {
+            if (idbPromise) return idbPromise;
+            idbPromise = new Promise((resolve) => {
+                if (!window.indexedDB) { resolve(null); return; }
+                const req = indexedDB.open(IDB_NAME, 1);
+                req.onupgradeneeded = (e) => {
+                    const d = e.target.result;
+                    if (!d.objectStoreNames.contains(IDB_STORE)) {
+                        d.createObjectStore(IDB_STORE, { keyPath: 'id' });
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => resolve(null);
+            });
+            return idbPromise;
+        }
+
+        async function idbGetAll() {
+            const idb = await openCacheDB();
+            if (!idb) return [];
+            return new Promise((resolve) => {
+                try {
+                    const tx = idb.transaction(IDB_STORE, 'readonly');
+                    const req = tx.objectStore(IDB_STORE).getAll();
+                    req.onsuccess = () => resolve(req.result || []);
+                    req.onerror = () => resolve([]);
+                } catch (e) { resolve([]); }
+            });
+        }
+
+        async function idbPut(entry) {
+            const idb = await openCacheDB();
+            if (!idb) return;
+            return new Promise((resolve) => {
+                try {
+                    const tx = idb.transaction(IDB_STORE, 'readwrite');
+                    tx.objectStore(IDB_STORE).put(entry);
+                    tx.oncomplete = () => resolve();
+                    tx.onerror = () => resolve();
+                } catch (e) { resolve(); }
+            });
+        }
+
+        async function idbDelete(id) {
+            const idb = await openCacheDB();
+            if (!idb) return;
+            return new Promise((resolve) => {
+                try {
+                    const tx = idb.transaction(IDB_STORE, 'readwrite');
+                    tx.objectStore(IDB_STORE).delete(id);
+                    tx.oncomplete = () => resolve();
+                    tx.onerror = () => resolve();
+                } catch (e) { resolve(); }
+            });
+        }
+
+        async function idbClear() {
+            const idb = await openCacheDB();
+            if (!idb) return;
+            return new Promise((resolve) => {
+                try {
+                    const tx = idb.transaction(IDB_STORE, 'readwrite');
+                    tx.objectStore(IDB_STORE).clear();
+                    tx.oncomplete = () => resolve();
+                    tx.onerror = () => resolve();
+                } catch (e) { resolve(); }
+            });
+        }
+
+        function getBadgeClass(courierName, existingClass) {
+            if (existingClass) return existingClass;
+            if (!courierName) return 'badge-buffer';
+            if (courierName === 'Myntra Shadowfax') return 'badge-myntra-shadowfax';
+            if (courierName.includes('Shadowfax')) return 'badge-shadowfax';
+            if (courierName.includes('Flipkart') || courierName.includes('E-Kart')) return 'badge-flipkart';
+            if (courierName === 'Myntra Logistics') return 'badge-myntra';
+            if (courierName === 'Valmo') return 'badge-valmo';
+            if (courierName === 'ElasticRun') return 'badge-elasticrun';
+            if (courierName === 'BlueDart') return 'badge-bluedart';
+            if (courierName === 'ATS') return 'badge-ats';
+            if (courierName === 'Delhivery') return 'badge-delhivery';
+            if (courierName === 'Xpressbees') return 'badge-xpressbees';
+            if (courierName === 'Shiprocket' || courierName === 'ShipRocket') return 'badge-shiprocket';
+            return 'badge-buffer';
+        }
+
+        function normalizeItem(node) {
+            if (!node.badgeClass) node.badgeClass = getBadgeClass(node.courier);
+            return node;
+        }
+
+        function flattenFirebaseData(snapshotVal) {
+            let items = [];
+            if (!snapshotVal) return items;
+            function extractItems(node) {
+                if (!node || typeof node !== 'object') return;
+                if (node.awb) { items.push(normalizeItem(node)); return; }
+                Object.values(node).forEach(childNode => extractItems(childNode));
+            }
+            extractItems(snapshotVal);
+            return items;
+        }
+
+        // ---- Parcels OMSGuru shows cancelled (incremental listeners + debounced render) ----
         let cancelledAwbs = {};
-        db.ref('warehouse/cancelled').on('value',
-            (snap) => { cancelledAwbs = snap.val() || {}; renderTakeOut(); },
-            (err) => console.warn('Cancelled list not available:', err && err.message));
+        let takeOutTimer = null;
+
+        function scheduleRenderTakeOut() {
+            if (takeOutTimer) return;
+            takeOutTimer = setTimeout(() => {
+                takeOutTimer = null;
+                renderTakeOut();
+            }, 100);
+        }
+
+        const cancelledRef = db.ref('warehouse/cancelled');
+        cancelledRef.on('child_added', (snap) => {
+            cancelledAwbs[snap.key] = snap.val();
+            scheduleRenderTakeOut();
+        }, (err) => console.warn('Cancelled list not available:', err && err.message));
+        cancelledRef.on('child_changed', (snap) => {
+            cancelledAwbs[snap.key] = snap.val();
+            scheduleRenderTakeOut();
+        });
+        cancelledRef.on('child_removed', (snap) => {
+            delete cancelledAwbs[snap.key];
+            scheduleRenderTakeOut();
+        });
 
         function cancelledInfo(awb) {
             const key = String(awb || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -431,7 +576,6 @@
 
         document.getElementById('cancel-ok').addEventListener('click', hideCancelledAlert);
 
-        // the parcel has to go in spite of it: two clicks, and the record says so
         let sendAnyway = '';
         const cancelSend = document.getElementById('cancel-send');
         cancelSend.addEventListener('click', () => {
@@ -446,7 +590,7 @@
             awbInput.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter' }));
         });
 
-        // scanned out today, cancelled only afterwards: to be found before the courier takes it
+        // Scanned out today, cancelled only afterwards
         const takeOutBox = document.getElementById('take-out');
         let takeOutKnown = new Set();
         const takeOutGoneKey = () => 'wh_take_out_gone_' + getLocalDateKey();
@@ -459,7 +603,8 @@
         function renderTakeOut() {
             const todayStr = getLocalDateKey();
             const gone = takeOutGone();
-            const rows = (firebaseData.outward || []).filter((i) => i.dateKey === todayStr && !i.cancelledSent && !gone.includes(i.awb) && cancelledInfo(i.awb))
+            const rows = (dayStore.outward[todayStr] || [])
+                .filter((i) => !i.cancelledSent && !gone.includes(i.awb) && cancelledInfo(i.awb))
                 .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
             takeOutBox.classList.toggle('hidden', rows.length === 0);
             if (rows.some((i) => !takeOutKnown.has(i.awb)) && audioUnlocked) {
@@ -498,41 +643,24 @@
             awbInput.focus();
         });
 
-        sellerSelect.addEventListener('change', function() {
-            awbInput.focus();
-        });
+        sellerSelect.addEventListener('change', function() { awbInput.focus(); });
 
         window.toggleShiprocketMode = function(isEnabled) {
             isShiprocketModeActive = isEnabled;
-            
-            // Transform Toggle Button Appearance (Fast 0.2s transition)
-            if(isEnabled){
+            if (isEnabled) {
                 srContainer.className = "flex items-center space-x-2 bg-gradient-to-r from-purple-600 to-fuchsia-600 px-4 py-2 rounded-full border border-purple-400 shadow-[0_0_15px_rgba(217,70,239,0.7)] transition-all duration-200 transform scale-105";
                 srLabelText.className = "text-xs font-black text-white uppercase tracking-wider";
-            } else {
-                srContainer.className = "flex items-center space-x-2 bg-gray-100 px-3 py-1.5 rounded-full border-2 border-gray-200 transition-all duration-200 transform scale-100";
-                srLabelText.className = "text-xs font-bold text-gray-600 uppercase tracking-wide";
-            }
-            
-            // Transform Whole Page Background & Theme
-            if (isEnabled) {
                 document.body.className = 'min-h-screen flex flex-col mode-shiprocket';
                 currentModeLabel.innerText = currentMode.toUpperCase() + ' 🚀 (SHIPROCKET)';
             } else {
+                srContainer.className = "flex items-center space-x-2 bg-gray-100 px-3 py-1.5 rounded-full border-2 border-gray-200 transition-all duration-200 transform scale-100";
+                srLabelText.className = "text-xs font-bold text-gray-600 uppercase tracking-wide";
                 document.body.className = `min-h-screen flex flex-col mode-${currentMode}`;
                 currentModeLabel.innerText = currentMode.toUpperCase();
             }
-
             renderStats();
             awbInput.focus();
         };
-
-        function getLocalDateKey(dateObj = new Date()) {
-            const y = dateObj.getFullYear();
-            const m = String(dateObj.getMonth() + 1).padStart(2, '0');
-            const d = String(dateObj.getDate()).padStart(2, '0');
-            return `${y}-${m}-${d}`;
-        }
 
         function isFlipkartShadowfaxAwb(awb) {
             const cleanAwb = String(awb || '').toUpperCase().replace(/(NYK|AJI|LI)$/, '').trim();
@@ -541,32 +669,23 @@
 
         function getParentCourier(courierName) {
             if (!courierName) return 'Buffer';
-            if (courierName === 'Myntra Shadowfax') return 'Myntra Shadowfax'; 
+            if (courierName === 'Myntra Shadowfax') return 'Myntra Shadowfax';
             if (courierName.includes('Shadowfax')) return 'Shadowfax';
             if (courierName.includes('E-Kart') || courierName.includes('Flipkart')) return 'E-Kart';
             if (courierName.includes('Myntra Logistics')) return 'Myntra Logistics';
-            return courierName; 
+            return courierName;
         }
 
         let courierToggleState = {
-            'E-Kart': true,
-            'Myntra Logistics': true,
-            'Myntra Shadowfax': true, 
-            'Delhivery': true,
-            'Xpressbees': true,
-            'Shadowfax': true,
-            'BlueDart': true,
-            'ATS': true,
-            'Valmo': true,
-            'ElasticRun': true,
-            'Shiprocket': true,
-            'Buffer': true
+            'E-Kart': true, 'Myntra Logistics': true, 'Myntra Shadowfax': true,
+            'Delhivery': true, 'Xpressbees': true, 'Shadowfax': true,
+            'BlueDart': true, 'ATS': true, 'Valmo': true,
+            'ElasticRun': true, 'Shiprocket': true, 'Buffer': true
         };
 
         function initCourierToggles() {
             const todayStr = getLocalDateKey();
             const savedDataStr = localStorage.getItem('wh_courier_toggles_v3');
-            
             if (savedDataStr) {
                 try {
                     const savedData = JSON.parse(savedDataStr);
@@ -575,26 +694,24 @@
                     } else {
                         localStorage.removeItem('wh_courier_toggles_v3');
                     }
-                } catch(e) { console.error("Error parsing toggle states:", e); }
+                } catch (e) { console.error("Error parsing toggle states:", e); }
             }
         }
 
         window.toggleCourier = function(courierName, isEnabled) {
             courierToggleState[courierName] = isEnabled;
-            
-            const todayStr = getLocalDateKey();
             localStorage.setItem('wh_courier_toggles_v3', JSON.stringify({
-                date: todayStr,
+                date: getLocalDateKey(),
                 states: courierToggleState
             }));
         };
 
-        initCourierToggles(); 
+        initCourierToggles();
 
         window.toggleAccordion = function(safeId) {
             const el = document.getElementById('acc-' + safeId);
             const arrow = document.getElementById('arrow-' + safeId);
-            if(el.classList.contains('hidden')) {
+            if (el.classList.contains('hidden')) {
                 el.classList.remove('hidden');
                 arrow.style.transform = 'rotate(180deg)';
                 el.style.opacity = '0';
@@ -603,26 +720,250 @@
                 el.classList.add('hidden');
                 arrow.style.transform = 'rotate(0deg)';
             }
-        }
-
-        function flattenFirebaseData(snapshotVal) {
-            let items = [];
-            if (!snapshotVal) return items;
-            function extractItems(node) {
-                if (!node || typeof node !== 'object') return;
-                if (node.awb) { items.push(node); return; }
-                Object.values(node).forEach(childNode => extractItems(childNode));
-            }
-            extractItems(snapshotVal);
-            return items;
-        }
+        };
 
         function getMergedData(mode) {
-            const fbList = firebaseData[mode] || [];
-            return fbList.slice().sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+            return firebaseData[mode] || [];
         }
 
-        function updateSyncStatusUI() {
+        // ---------------- REBUILD & CROSS-STATION CACHE RECONCILIATION ----------------
+        let rebuildRafId = null;
+
+        function scheduleRebuildAndRender() {
+            if (rebuildRafId) return;
+            rebuildRafId = requestAnimationFrame(() => {
+                rebuildRafId = null;
+                rebuildDerivedState();
+                updateUI();
+            });
+        }
+
+        function rebuildDerivedState() {
+            const todayStr = getLocalDateKey();
+            const latestByAwb = new Map();
+
+            // Pass 1: find the latest timestamp & mode for every AWB across both modes
+            ['outward', 'inward'].forEach(mode => {
+                const days = dayStore[mode];
+                for (const dateKey in days) {
+                    const list = days[dateKey];
+                    for (let i = 0; i < list.length; i++) {
+                        const item = list[i];
+                        const existing = latestByAwb.get(item.awb);
+                        if (!existing || (item.timestamp || 0) > (existing.timestamp || 0)) {
+                            latestByAwb.set(item.awb, { ...item, mode });
+                        }
+                    }
+                }
+            });
+
+            // Pass 2: prune stale cached records superseded by a newer scan on another station
+            const outAll = [];
+            const inAll = [];
+            ['outward', 'inward'].forEach(mode => {
+                const days = dayStore[mode];
+                const target = mode === 'outward' ? outAll : inAll;
+                for (const dateKey in days) {
+                    const list = days[dateKey];
+                    let mutated = false;
+                    const kept = [];
+                    for (let i = 0; i < list.length; i++) {
+                        const item = list[i];
+                        const latest = latestByAwb.get(item.awb);
+                        if (latest && latest.mode !== mode && (latest.timestamp || 0) >= (item.timestamp || 0)) {
+                            mutated = true;
+                            continue;
+                        }
+                        kept.push(item);
+                        target.push(item);
+                    }
+                    if (mutated) {
+                        days[dateKey] = kept;
+                        if (dateKey < todayStr) {
+                            idbPut({ id: `${mode}_${dateKey}`, mode, dateKey, items: kept, finalized: true });
+                        }
+                    }
+                }
+            });
+
+            outAll.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+            inAll.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+            firebaseData.outward = outAll;
+            firebaseData.inward = inAll;
+            globalAwbHistory = latestByAwb;
+        }
+
+        function removeFromLocalDayStore(mode, dateKey, awb) {
+            const list = dayStore[mode][dateKey];
+            if (!list) return;
+            const filtered = list.filter(i => i.awb !== awb);
+            dayStore[mode][dateKey] = filtered;
+            if (dateKey < getLocalDateKey()) {
+                idbPut({ id: `${mode}_${dateKey}`, mode, dateKey, items: filtered, finalized: true });
+            }
+            scheduleRebuildAndRender();
+        }
+
+        // ---------------- BANDWIDTH-OPTIMIZED SYNC ENGINE ----------------
+        async function fetchShallowDateKeys(mode) {
+            try {
+                const res = await fetch(`${firebaseConfig.databaseURL}/warehouse/${mode}.json?shallow=true`);
+                if (!res.ok) return null;
+                const data = await res.json();
+                return data ? Object.keys(data) : [];
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function detachTodayListeners() {
+            activeTodayRefs.forEach(({ ref, event, fn }) => ref.off(event, fn));
+            activeTodayRefs = [];
+        }
+
+        function attachTodayListeners(todayStr) {
+            detachTodayListeners();
+            activeTodayKey = todayStr;
+            todayCourierStore = { outward: {}, inward: {} };
+            dayStore.outward[todayStr] = [];
+            dayStore.inward[todayStr] = [];
+
+            ['outward', 'inward'].forEach(mode => {
+                const ref = db.ref(`warehouse/${mode}/${todayStr}`);
+
+                const onAddOrChange = (snap) => {
+                    todayCourierStore[mode][snap.key] = flattenFirebaseData(snap.val());
+                    dayStore[mode][todayStr] = Object.values(todayCourierStore[mode]).flat();
+                    scheduleRebuildAndRender();
+                };
+
+                const onRemove = (snap) => {
+                    delete todayCourierStore[mode][snap.key];
+                    dayStore[mode][todayStr] = Object.values(todayCourierStore[mode]).flat();
+                    scheduleRebuildAndRender();
+                };
+
+                ref.on('child_added', onAddOrChange);
+                ref.on('child_changed', onAddOrChange);
+                ref.on('child_removed', onRemove);
+                activeTodayRefs.push(
+                    { ref, event: 'child_added', fn: onAddOrChange },
+                    { ref, event: 'child_changed', fn: onAddOrChange },
+                    { ref, event: 'child_removed', fn: onRemove }
+                );
+            });
+        }
+
+        async function initializeDatabaseSync(forceRefresh = false) {
+            historicalSyncDone = false;
+            const todayStr = getLocalDateKey();
+            const cutoffDateKey = getDateKeyOffset(-RETENTION_DAYS);
+            const cleanupNeeded = localStorage.getItem('wh_last_cleanup_date') !== todayStr;
+
+            // 1. Attach real-time incremental listeners ONLY for today (0 duplicate download)
+            attachTodayListeners(todayStr);
+
+            // 2. Load finalized past days instantly from IndexedDB (0 Firebase bytes)
+            const cachedFinalized = new Set();
+            if (forceRefresh) {
+                await idbClear();
+                dayStore.outward = { [todayStr]: dayStore.outward[todayStr] || [] };
+                dayStore.inward = { [todayStr]: dayStore.inward[todayStr] || [] };
+            } else {
+                const cachedRows = await idbGetAll();
+                for (const row of cachedRows) {
+                    if (row.dateKey < cutoffDateKey) {
+                        idbDelete(row.id);
+                    } else if (row.finalized && row.dateKey < todayStr) {
+                        dayStore[row.mode][row.dateKey] = (row.items || []).map(normalizeItem);
+                        cachedFinalized.add(row.id);
+                    }
+                }
+                scheduleRebuildAndRender();
+            }
+
+            // 3. Discover missing past days via ~350B shallow REST query (or fallback per-day fetch)
+            await Promise.all(['outward', 'inward'].map(async (mode) => {
+                const remoteKeys = await fetchShallowDateKeys(mode);
+
+                if (remoteKeys !== null) {
+                    // Cleanup old keys directly from shallow list (0 extra read bytes)
+                    if (cleanupNeeded) {
+                        remoteKeys
+                            .filter(k => k < cutoffDateKey)
+                            .forEach(oldKey => {
+                                db.ref(`warehouse/${mode}/${oldKey}`).remove()
+                                    .then(() => console.log(`Auto-Deleted 15+ days old data: ${mode} -> ${oldKey}`))
+                                    .catch(e => console.error('Auto-Delete Error:', e));
+                            });
+                    }
+
+                    // Fetch ONLY past days that exist remotely and are not yet finalized in IndexedDB
+                    const missingDays = remoteKeys.filter(
+                        k => k >= cutoffDateKey && k < todayStr && !cachedFinalized.has(`${mode}_${k}`)
+                    );
+
+                    await Promise.all(missingDays.map(async (dateKey) => {
+                        const snap = await db.ref(`warehouse/${mode}/${dateKey}`).once('value');
+                        const items = flattenFirebaseData(snap.val());
+                        dayStore[mode][dateKey] = items;
+                        await idbPut({ id: `${mode}_${dateKey}`, mode, dateKey, items, finalized: true });
+                    }));
+                } else {
+                    // Fallback if REST shallow query is unavailable
+                    const missingDays = [];
+                    for (let i = 1; i <= RETENTION_DAYS; i++) {
+                        const dateKey = getDateKeyOffset(-i);
+                        if (!cachedFinalized.has(`${mode}_${dateKey}`)) missingDays.push(dateKey);
+                    }
+
+                    await Promise.all(missingDays.map(async (dateKey) => {
+                        const snap = await db.ref(`warehouse/${mode}/${dateKey}`).once('value');
+                        const items = flattenFirebaseData(snap.val());
+                        dayStore[mode][dateKey] = items;
+                        await idbPut({ id: `${mode}_${dateKey}`, mode, dateKey, items, finalized: true });
+                    }));
+
+                    if (cleanupNeeded) {
+                        const expiredCutoff = getDateKeyOffset(-(RETENTION_DAYS + 1));
+                        const oldSnap = await db.ref(`warehouse/${mode}`).orderByKey().endAt(expiredCutoff).once('value');
+                        oldSnap.forEach(childSnap => {
+                            db.ref(`warehouse/${mode}/${childSnap.key}`).remove()
+                                .catch(e => console.error('Auto-Delete Error:', e));
+                        });
+                    }
+                }
+            }));
+
+            if (cleanupNeeded) localStorage.setItem('wh_last_cleanup_date', todayStr);
+            historicalSyncDone = true;
+            scheduleRebuildAndRender();
+        }
+
+        window.forceResyncCache = async (btn) => {
+            const orig = btn.innerText;
+            btn.innerText = '⏳ Refreshing...';
+            btn.disabled = true;
+            try {
+                await initializeDatabaseSync(true);
+            } finally {
+                btn.innerText = orig;
+                btn.disabled = false;
+            }
+        };
+
+        // Handle midnight rollover if dashboard stays open overnight
+        setInterval(() => {
+            const nowKey = getLocalDateKey();
+            if (activeTodayKey && nowKey !== activeTodayKey) {
+                initializeDatabaseSync(false);
+                renderKeptAside();
+            }
+        }, 60000);
+
+        // ---------------- SYNC STATUS & CONNECTION ----------------
+        let syncRenderRaf = null;
+        function updateSyncStatusUI(shouldRenderList = true) {
             if (pendingFirebaseWrites.size > 0) {
                 syncStatusEl.innerText = `⏳ Syncing ${pendingFirebaseWrites.size} items...`;
                 syncStatusEl.className = "text-xs bg-amber-500 text-white font-bold px-2.5 py-1 rounded-full animate-pulse shadow-sm";
@@ -630,62 +971,31 @@
                 syncStatusEl.innerText = "☁️ All Synced";
                 syncStatusEl.className = "text-xs bg-green-500 text-white font-bold px-2.5 py-1 rounded-full shadow-sm";
             }
-            renderList();
+            if (shouldRenderList && !syncRenderRaf) {
+                syncRenderRaf = requestAnimationFrame(() => {
+                    syncRenderRaf = null;
+                    renderList();
+                });
+            }
         }
 
         db.ref('.info/connected').on('value', (snapshot) => {
             if (snapshot.val() === true) {
-                updateSyncStatusUI();
+                updateSyncStatusUI(false);
                 awbInput.disabled = false;
                 awbInput.placeholder = "Ready to scan...";
                 awbInput.focus();
-                scanMessage.innerText = ""; 
+                scanMessage.innerText = "";
             } else {
                 syncStatusEl.innerText = "⛔ Offline (Blocked)";
                 syncStatusEl.className = "text-xs bg-red-600 text-white font-bold px-2.5 py-1 rounded-full animate-pulse";
-                awbInput.disabled = true; 
+                awbInput.disabled = true;
                 awbInput.placeholder = "NO INTERNET - Scanning Paused";
-                awbInput.value = ""; 
+                awbInput.value = "";
                 showMessage("❌ Connection Lost: Scanning is disabled until reconnected.", "text-white bg-red-600 px-3 py-1 rounded shadow-md");
-                playSound('error'); 
+                playSound('error');
             }
         });
-
-        function initializeDatabaseSync() {
-            db.ref('warehouse/outward').once('value').then(snap => {
-                const list = flattenFirebaseData(snap.val());
-                firebaseData.outward = list;
-                list.forEach(i => globalAwbHistory.set(i.awb, { ...i, mode: 'outward' }));
-                updateUI();
-            });
-
-            db.ref('warehouse/inward').once('value').then(snap => {
-                const list = flattenFirebaseData(snap.val());
-                firebaseData.inward = list;
-                list.forEach(i => globalAwbHistory.set(i.awb, { ...i, mode: 'inward' }));
-                updateUI();
-            });
-
-            const todayStr = getLocalDateKey();
-            
-            db.ref(`warehouse/outward/${todayStr}`).on('value', (snapshot) => {
-                const todayList = flattenFirebaseData(snapshot.val());
-                let olderItems = firebaseData.outward.filter(i => i.dateKey !== todayStr);
-                firebaseData.outward = [...olderItems, ...todayList];
-                todayList.forEach(i => globalAwbHistory.set(i.awb, { ...i, mode: 'outward' }));
-                updateUI();
-            });
-            
-            db.ref(`warehouse/inward/${todayStr}`).on('value', (snapshot) => {
-                const todayList = flattenFirebaseData(snapshot.val());
-                let olderItems = firebaseData.inward.filter(i => i.dateKey !== todayStr);
-                firebaseData.inward = [...olderItems, ...todayList];
-                todayList.forEach(i => globalAwbHistory.set(i.awb, { ...i, mode: 'inward' }));
-                updateUI();
-            });
-        }
-
-        initializeDatabaseSync();
 
         function updateUI() {
             renderList();
@@ -694,27 +1004,27 @@
             renderTakeOut();
         }
 
+        // ---------------- COURIER & MARKETPLACE DETECTION ----------------
         function detectCourier(awb) {
             const cleanAwb = awb.replace(/(NYK|AJI|LI)$/, '');
             const len = cleanAwb.length;
-            
+
             if (/[A-Z]/.test(cleanAwb)) {
                 if (cleanAwb.startsWith('SRSC') || cleanAwb.startsWith('SRSP')) return { name: 'E-Kart (Wishlink)', class: 'badge-flipkart' };
                 if (cleanAwb.startsWith('AM') || cleanAwb.startsWith('AC')) return { name: 'ATS', class: 'badge-ats' };
-                if (cleanAwb.startsWith('MYSF')) return { name: 'Myntra Shadowfax', class: 'badge-myntra-shadowfax' }; 
+                if (cleanAwb.startsWith('MYSF')) return { name: 'Myntra Shadowfax', class: 'badge-myntra-shadowfax' };
                 if (isFlipkartShadowfaxAwb(cleanAwb)) return { name: 'Shadowfax', class: 'badge-shadowfax' };
                 if (cleanAwb.startsWith('SF')) return { name: 'Shadowfax', class: 'badge-shadowfax' };
                 if (cleanAwb.startsWith('VL')) return { name: 'Valmo', class: 'badge-valmo' };
                 if (cleanAwb.startsWith('MH')) return { name: 'ElasticRun', class: 'badge-elasticrun' };
-                if (cleanAwb.startsWith('MY')) return { name: 'Myntra Logistics', class: 'badge-myntra' }; 
+                if (cleanAwb.startsWith('MY')) return { name: 'Myntra Logistics', class: 'badge-myntra' };
                 if (cleanAwb.startsWith('CLQ')) return { name: 'E-Kart (TataCliq)', class: 'badge-flipkart' };
                 if (cleanAwb.startsWith('NK')) return { name: 'E-Kart (Nykaa)', class: 'badge-flipkart' };
-                if (cleanAwb.startsWith('LM')) return { name: 'E-Kart (LimeRoad)', class: 'badge-flipkart' }; 
-                if (cleanAwb.startsWith('FMP')) return { name: 'Flipkart / E-Kart', class: 'badge-flipkart' }; 
-                
+                if (cleanAwb.startsWith('LM')) return { name: 'E-Kart (LimeRoad)', class: 'badge-flipkart' };
+                if (cleanAwb.startsWith('FMP')) return { name: 'Flipkart / E-Kart', class: 'badge-flipkart' };
             } else if (/^\d+$/.test(cleanAwb)) {
                 if (len === 11) return { name: 'BlueDart', class: 'badge-bluedart' };
-                if (len === 12) return { name: 'ATS', class: 'badge-ats' }; 
+                if (len === 12) return { name: 'ATS', class: 'badge-ats' };
                 if ((len === 14 || len === 16) && (cleanAwb.startsWith('16') || cleanAwb.startsWith('37') || cleanAwb.startsWith('133'))) return { name: 'ATS', class: 'badge-ats' };
                 if (len >= 13 && len <= 16) {
                     if (cleanAwb.startsWith('134') || cleanAwb.startsWith('136') || cleanAwb.startsWith('141')) return { name: 'Xpressbees', class: 'badge-xpressbees' };
@@ -728,24 +1038,21 @@
             const courierObj = detectCourier(awb);
             const courierName = courierObj.name;
             const isFlipkartShadowfax = isFlipkartShadowfaxAwb(awb);
-            
+
             if (courierName === 'BlueDart' && ['Meesho', 'Flipkart', 'Myntra', 'Amazon'].includes(marketplace)) return false;
             if (courierName === 'Valmo' && marketplace !== 'Meesho') return false;
             if (courierName === 'Delhivery' && ['Flipkart', 'Myntra', 'Amazon'].includes(marketplace)) return false;
             if (courierName === 'Xpressbees' && ['Flipkart', 'Myntra', 'Amazon'].includes(marketplace)) return false;
             if (courierName === 'Shadowfax' && (marketplace === 'Amazon' || (marketplace === 'Flipkart' && !isFlipkartShadowfax))) return false;
             if (courierName === 'ElasticRun' && marketplace !== 'Meesho') return false;
-            
             if (courierName === 'ATS' && !['Amazon', 'Wishlink'].includes(marketplace)) return false;
             if (courierName.includes('Wishlink') && marketplace !== 'Wishlink') return false;
 
             const isMyntraSig = awb.startsWith('MY');
-            const isFlipkartSig = awb.startsWith('FMP') || isFlipkartShadowfax; 
-            const isValmoSig = awb.startsWith('VL');
+            const isFlipkartSig = awb.startsWith('FMP') || isFlipkartShadowfax;
             const isEkartWishlinkSig = awb.startsWith('SRSC') || awb.startsWith('SRSP');
-            
-            const isAmazonSig = (awb.length === 12 && /^\d+$/.test(awb)) || 
-                                ((awb.length === 14 || awb.length === 16) && (awb.startsWith('16') || awb.startsWith('37') || awb.startsWith('133'))) || 
+            const isAmazonSig = (awb.length === 12 && /^\d+$/.test(awb)) ||
+                                ((awb.length === 14 || awb.length === 16) && (awb.startsWith('16') || awb.startsWith('37') || awb.startsWith('133'))) ||
                                 awb.startsWith('AM') || awb.startsWith('AC');
 
             if (marketplace === 'Flipkart' && !isFlipkartSig) return false;
@@ -753,10 +1060,11 @@
             if (marketplace === 'Wishlink' && !isEkartWishlinkSig && courierName === 'E-Kart (Wishlink)') return false;
             if (marketplace === 'Meesho' && (isFlipkartSig || isMyntraSig || isAmazonSig || isEkartWishlinkSig)) return false;
             if (marketplace === 'Amazon' && !isAmazonSig) return false;
-            
+
             return true;
         }
 
+        // ---------------- SCAN HANDLER ----------------
         awbInput.addEventListener('keypress', function(e) {
             if (e.key === 'Enter') {
                 scanMessage.innerText = '';
@@ -765,40 +1073,34 @@
 
                 let awb = this.value.toUpperCase().split('|')[0].replace(/[^A-Z0-9]/g, "").trim();
                 if (awb === '') return;
-                
-                if (awb.startsWith('SWLOMS') || awb.startsWith('MPP') || awb.startsWith('EPTS') || 
-                    awb.startsWith('ANNAP') || awb.startsWith('E8') || awb.startsWith('B3') || 
+
+                if (awb.startsWith('SWLOMS') || awb.startsWith('MPP') || awb.startsWith('EPTS') ||
+                    awb.startsWith('ANNAP') || awb.startsWith('E8') || awb.startsWith('B3') ||
                     awb.startsWith('M6A') || awb.startsWith('DA') || awb.startsWith('INVOICENO') || awb.length < 8) {
-                    
                     playSound('error');
                     showMessage(`❌ INVALID BARCODE: Unrecognized format or length (${awb}). Please scan a valid AWB.`, 'text-white bg-red-600 px-3 py-1 rounded shadow-md');
-                    this.value = ''; 
-                    this.focus(); 
+                    this.value = '';
+                    this.focus();
                     return;
                 }
 
                 const courierInfo = detectCourier(awb);
                 let customMsg = `✅ Processed: ${awb}`;
                 let colorClass = 'text-green-700 bg-green-100 border border-green-200 px-3 py-1 rounded shadow-sm';
-
                 const historicalRecord = globalAwbHistory.get(awb);
 
                 if (currentMode === 'outward') {
-
                     const cancelled = sendAnyway === awb ? null : cancelledInfo(awb);
                     if (cancelled) {
                         showCancelledAlert(awb, cancelled, historicalRecord);
                         this.value = ''; this.focus(); return;
                     }
-                    
-                    let parentCourier = getParentCourier(courierInfo.name);
 
+                    let parentCourier = getParentCourier(courierInfo.name);
                     if (courierToggleState[parentCourier] === false && !isShiprocketModeActive) {
                         playSound('error');
                         showMessage(`❌ OPERATION HALTED: Dispatch for ${parentCourier} is currently marked as closed.`, 'text-white bg-red-600 px-3 py-1 rounded shadow-md');
-                        this.value = ''; 
-                        this.focus(); 
-                        return;
+                        this.value = ''; this.focus(); return;
                     }
 
                     if (!isShiprocketModeActive) {
@@ -814,9 +1116,8 @@
                         else if (courierInfo.name === 'Valmo' || courierInfo.name === 'ElasticRun') sellerSelect.value = 'Meesho';
                         else if (courierInfo.name === 'ATS' && sellerSelect.value !== 'Wishlink') sellerSelect.value = 'Amazon';
                     }
-                    
-                    const finalSeller = sellerSelect.value;
 
+                    const finalSeller = sellerSelect.value;
                     if (!verifyMarketplaceMatch(awb, finalSeller)) {
                         playSound('error');
                         if (finalSeller === 'Flipkart' && !awb.startsWith('FMP') && !isFlipkartShadowfaxAwb(awb)) {
@@ -841,13 +1142,14 @@
                         if (historicalRecord.mode === 'outward') {
                             showMessage(`❌ DUPLICATE DETECTED: Already recorded in OUTWARD on ${historicalRecord.date} at ${historicalRecord.time}.`, 'text-white bg-red-600 px-3 py-1 rounded shadow-md');
                             playSound('duplicate');
-                            this.value = ''; this.focus(); return; 
+                            this.value = ''; this.focus(); return;
                         } else if (historicalRecord.mode === 'inward') {
                             pendingFirebaseWrites.add(`del_in_${awb}`);
-                            updateSyncStatusUI();
-                            
+                            updateSyncStatusUI(false);
+                            removeFromLocalDayStore('inward', historicalRecord.dateKey, historicalRecord.awb);
+
                             db.ref(`warehouse/inward/${historicalRecord.dateKey}/${historicalRecord.courier}/${historicalRecord.seller}/${historicalRecord.awb}`).remove()
-                                .then(() => { pendingFirebaseWrites.delete(`del_in_${awb}`); updateSyncStatusUI(); });
+                                .finally(() => { pendingFirebaseWrites.delete(`del_in_${awb}`); updateSyncStatusUI(false); });
 
                             customMsg = `🔄 RE-DISPATCHED: Successfully removed from Inward and moved to Outward: ${awb}`;
                             colorClass = 'text-green-700 bg-green-100 border border-green-200 px-3 py-1 rounded shadow-sm';
@@ -857,7 +1159,6 @@
                     saveRecordNativeQueue(awb, finalSeller, courierInfo, customMsg, colorClass);
 
                 } else if (currentMode === 'inward') {
-                    
                     if (!historicalRecord || historicalRecord.mode !== 'outward') {
                         playSound('error');
                         showMessage(`❌ TRACE ERROR: AWB not located in Outward logs. Cannot proceed with Inward operation.`, 'text-white bg-red-600 px-3 py-1 rounded shadow-md');
@@ -872,12 +1173,12 @@
                     }
 
                     const finalSeller = historicalRecord.seller;
-                    
                     pendingFirebaseWrites.add(`del_out_${awb}`);
-                    updateSyncStatusUI();
-                    
+                    updateSyncStatusUI(false);
+                    removeFromLocalDayStore('outward', historicalRecord.dateKey, historicalRecord.awb);
+
                     db.ref(`warehouse/outward/${historicalRecord.dateKey}/${historicalRecord.courier}/${historicalRecord.seller}/${historicalRecord.awb}`).remove()
-                        .then(() => { pendingFirebaseWrites.delete(`del_out_${awb}`); updateSyncStatusUI(); });
+                        .finally(() => { pendingFirebaseWrites.delete(`del_out_${awb}`); updateSyncStatusUI(false); });
 
                     customMsg = `🔄 INWARD CONFIRMED: Successfully processed and removed from Outward queue: ${awb}`;
                     colorClass = 'text-blue-700 bg-blue-50 border border-blue-200 px-3 py-1 rounded shadow-sm';
@@ -889,30 +1190,29 @@
 
         function saveRecordNativeQueue(awb, finalSeller, courierInfo, customMsg, colorClass) {
             const now = new Date();
-            const dateKey = getLocalDateKey(now); 
+            const dateKey = getLocalDateKey(now);
             const d = String(now.getDate()).padStart(2, '0');
             const m = String(now.getMonth() + 1).padStart(2, '0');
             const y = now.getFullYear();
-            const formattedDate = `${d}-${m}-${y}`;
 
-            const newItem = {
+            // Lean payload: omit CSS badgeClass and false boolean flags to cut Firebase storage & bandwidth
+            const payload = {
                 dateKey: dateKey,
-                date: formattedDate,
+                date: `${d}-${m}-${y}`,
                 time: now.toLocaleTimeString(),
                 timestamp: now.getTime(),
                 courier: courierInfo.name,
                 seller: finalSeller,
-                awb: awb,
-                badgeClass: courierInfo.class,
-                isShiprocket: isShiprocketModeActive
+                awb: awb
             };
-            if (sendAnyway === awb) newItem.cancelledSent = true;
+            if (isShiprocketModeActive) payload.isShiprocket = true;
+            if (sendAnyway === awb) payload.cancelledSent = true;
             sendAnyway = '';
 
-            globalAwbHistory.set(awb, { ...newItem, mode: currentMode });
+            globalAwbHistory.set(awb, { ...payload, badgeClass: courierInfo.class, mode: currentMode });
 
             sessionCountEl.classList.remove('animate-pop');
-            void sessionCountEl.offsetWidth; 
+            void sessionCountEl.offsetWidth;
             sessionCountEl.classList.add('animate-pop');
 
             awbInput.classList.remove('scan-success-pulse');
@@ -928,7 +1228,7 @@
                 localStorage.setItem('wh_session_inward', sessionCountInward);
                 sessionCountEl.innerText = sessionCountInward;
             }
-            
+
             showMessage(customMsg, colorClass);
             playSound('success');
 
@@ -936,19 +1236,18 @@
             awbInput.focus();
 
             pendingFirebaseWrites.add(awb);
-            updateSyncStatusUI(); 
+            updateSyncStatusUI(true);
 
             const path = `warehouse/${currentMode}/${dateKey}/${courierInfo.name}/${finalSeller}/${awb}`;
-            
-            db.ref(path).set(newItem)
+            db.ref(path).set(payload)
                 .then(() => {
                     pendingFirebaseWrites.delete(awb);
-                    updateSyncStatusUI();
+                    updateSyncStatusUI(true);
                 })
                 .catch(error => {
                     console.error("Firebase Synchronization Failure for AWB:", awb, error);
                     pendingFirebaseWrites.delete(awb);
-                    updateSyncStatusUI();
+                    updateSyncStatusUI(true);
                 });
         }
 
@@ -961,14 +1260,9 @@
             const listEl = document.getElementById('scan-list');
             const showMoreBtn = document.getElementById('show-more-container');
             const dataToRender = getMergedData(currentMode);
-            
+
             const listCountBtn = document.getElementById('active-list-count');
             listCountBtn.innerText = `${dataToRender.length} items`;
-            listCountBtn.classList.remove('animate-pop');
-            void listCountBtn.offsetWidth;
-            listCountBtn.classList.add('animate-pop');
-
-            listEl.innerHTML = '';
 
             if (dataToRender.length === 0) {
                 listEl.innerHTML = `
@@ -977,25 +1271,24 @@
                         <p class="text-lg font-medium text-gray-500">No records found for the current session.</p>
                         <p class="text-sm">Initiate scanning to populate the operational history.</p>
                     </div>`;
-                if(showMoreBtn) showMoreBtn.classList.add('hidden');
+                if (showMoreBtn) showMoreBtn.classList.add('hidden');
                 return;
             }
 
             const itemsToShow = dataToRender.slice(0, currentDisplayLimit);
+            const frag = document.createDocumentFragment();
 
             itemsToShow.forEach((item, index) => {
                 const li = document.createElement('li');
-                
-                const isNewest = (index === 0);
-                li.className = `bg-white p-4 rounded-xl shadow-sm border border-gray-100 flex justify-between items-center mb-3 transition-all duration-200 ${isNewest ? 'animate-pop' : ''}`;
-                
+                li.className = `bg-white p-4 rounded-xl shadow-sm border border-gray-100 flex justify-between items-center mb-3 transition-all duration-200 ${index === 0 ? 'animate-pop' : ''}`;
+
                 const isPending = pendingFirebaseWrites.has(item.awb);
-                const syncBadge = isPending 
+                const syncBadge = isPending
                     ? `<span class="text-[10px] bg-amber-100 text-amber-700 font-bold px-2 py-0.5 rounded-full ml-2 animate-pulse border border-amber-200">⏳ Syncing</span>`
                     : `<span class="text-[10px] bg-green-50 text-green-700 font-bold px-2 py-0.5 rounded-full ml-2 border border-green-200">☁️ Synced</span>`;
 
                 const displayCourier = item.courier === 'Flipkart Shadowfax' ? 'Shadowfax' : item.courier;
-                const displayBadge = item.courier === 'Flipkart Shadowfax' ? 'badge-shadowfax' : (item.badgeClass || 'badge-buffer');
+                const displayBadge = item.courier === 'Flipkart Shadowfax' ? 'badge-shadowfax' : getBadgeClass(item.courier, item.badgeClass);
 
                 li.innerHTML = `
                     <div class="flex items-center space-x-4">
@@ -1013,21 +1306,18 @@
                         ${item.seller && item.seller !== 'N/A' ? `<span class="bg-gray-50 text-gray-600 px-2.5 py-1 rounded-md text-xs font-bold mr-3 border border-gray-200 shadow-sm">🛒 ${item.seller}</span>` : ''}
                         <span class="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider shadow-sm ${displayBadge}">${displayCourier}</span>
                     </div>`;
-                listEl.appendChild(li);
+                frag.appendChild(li);
             });
 
-            if (dataToRender.length > currentDisplayLimit) {
-                if (showMoreBtn) showMoreBtn.classList.remove('hidden');
-            } else {
-                if (showMoreBtn) showMoreBtn.classList.add('hidden');
-            }
+            listEl.innerHTML = '';
+            listEl.appendChild(frag);
+            if (showMoreBtn) showMoreBtn.classList.toggle('hidden', dataToRender.length <= currentDisplayLimit);
         }
 
         function renderStats() {
             const statsEl = document.getElementById('courier-stats');
-            const allItems = getMergedData(currentMode);
             const todayStr = getLocalDateKey();
-            const todaysItems = allItems.filter(i => i.dateKey === todayStr);
+            const todaysItems = dayStore[currentMode][todayStr] || [];
 
             let groups = {};
             let bufferAWBs = [];
@@ -1035,7 +1325,7 @@
             const defaultCouriers = [
                 { name: 'E-Kart', badge: 'badge-flipkart' },
                 { name: 'Myntra Logistics', badge: 'badge-myntra' },
-                { name: 'Myntra Shadowfax', badge: 'badge-myntra-shadowfax' }, 
+                { name: 'Myntra Shadowfax', badge: 'badge-myntra-shadowfax' },
                 { name: 'Shadowfax', badge: 'badge-shadowfax' },
                 { name: 'Delhivery', badge: 'badge-delhivery' },
                 { name: 'Xpressbees', badge: 'badge-xpressbees' },
@@ -1051,63 +1341,45 @@
             });
 
             todaysItems.forEach(i => {
-                if (i.courier === 'Buffer') { 
-                    bufferAWBs.push(i.awb); 
-                    return; 
+                if (i.courier === 'Buffer') {
+                    bufferAWBs.push(i.awb);
+                    return;
                 }
 
                 const isShiprocketItem = (i.isShiprocket === true || i.seller === 'Shiprocket' || i.courier === 'ShipRocket');
 
                 if (isShiprocketItem) {
                     let parent = 'Shiprocket';
-                    if (!groups[parent]) {
-                        groups[parent] = { total: 0, badge: 'badge-shiprocket', subBreakdown: {}, isShiprocketGroup: true };
-                    }
                     groups[parent].total++;
-                    
                     let cName = getParentCourier(i.courier);
                     if (cName === 'ShipRocket') cName = 'General';
-                    
-                    if (!groups[parent].subBreakdown[cName]) {
-                        groups[parent].subBreakdown[cName] = { total: 0, sellers: {} };
-                    }
+                    if (!groups[parent].subBreakdown[cName]) groups[parent].subBreakdown[cName] = { total: 0, sellers: {} };
                     groups[parent].subBreakdown[cName].total++;
 
                     let sName = (i.seller && i.seller !== 'Shiprocket' && i.seller !== 'N/A')
                         ? i.seller
                         : (isFlipkartShadowfaxAwb(i.awb) || i.courier === 'Flipkart Shadowfax' ? 'Flipkart' : 'Other');
-                    if (!groups[parent].subBreakdown[cName].sellers[sName]) {
-                        groups[parent].subBreakdown[cName].sellers[sName] = 0;
-                    }
-                    groups[parent].subBreakdown[cName].sellers[sName]++;
-
+                    groups[parent].subBreakdown[cName].sellers[sName] = (groups[parent].subBreakdown[cName].sellers[sName] || 0) + 1;
                 } else {
                     let parent = getParentCourier(i.courier);
                     if (!groups[parent]) {
-                        groups[parent] = { total: 0, badge: i.badgeClass, subBreakdown: {}, isShiprocketGroup: false };
+                        groups[parent] = { total: 0, badge: getBadgeClass(i.courier, i.badgeClass), subBreakdown: {}, isShiprocketGroup: false };
                     }
-                    
                     groups[parent].total++;
-                    
                     let seller = (isFlipkartShadowfaxAwb(i.awb) || i.courier === 'Flipkart Shadowfax')
                         ? 'Flipkart'
                         : ((i.seller && i.seller !== 'N/A') ? i.seller : 'Other');
-                    if (!groups[parent].subBreakdown[seller]) {
-                        groups[parent].subBreakdown[seller] = 0;
-                    }
-                    groups[parent].subBreakdown[seller]++;
+                    groups[parent].subBreakdown[seller] = (groups[parent].subBreakdown[seller] || 0) + 1;
                 }
             });
 
-            statsEl.innerHTML = '';
-            
+            let html = '';
             for (const [parentName, info] of Object.entries(groups)) {
                 const isDefault = defaultCouriers.some(dc => dc.name === parentName);
                 if (info.total === 0 && !isDefault) continue;
 
                 const isChecked = courierToggleState[parentName] !== false;
-                const safeId = parentName.replace(/[^a-zA-Z0-9]/g, '-'); 
-
+                const safeId = parentName.replace(/[^a-zA-Z0-9]/g, '-');
                 let subHTML = '';
 
                 if (info.isShiprocketGroup) {
@@ -1120,7 +1392,6 @@
                                     <span class="font-bold bg-gray-50 px-1.5 rounded text-gray-700 border border-gray-100">${count}</span>
                                 </div>`;
                         }
-                        
                         subHTML += `
                             <div class="bg-gradient-to-r from-purple-50 to-fuchsia-50 border border-purple-100 shadow-sm px-3 py-2 rounded-lg mb-2 transition-all hover:shadow-md">
                                 <div class="flex justify-between items-center text-xs text-purple-900 font-bold mb-1">
@@ -1130,11 +1401,7 @@
                                 ${sellersHTML}
                             </div>`;
                     }
-                    
-                    if (Object.keys(info.subBreakdown).length === 0) {
-                        subHTML = `<div class="text-xs text-gray-400 italic px-3 py-2 bg-gray-50 rounded-lg border border-dashed border-gray-200">No parcels processed</div>`;
-                    }
-
+                    if (!subHTML) subHTML = `<div class="text-xs text-gray-400 italic px-3 py-2 bg-gray-50 rounded-lg border border-dashed border-gray-200">No parcels processed</div>`;
                 } else {
                     for (const [subKey, count] of Object.entries(info.subBreakdown)) {
                         subHTML += `
@@ -1143,25 +1410,19 @@
                                 <span class="font-bold bg-gray-100 text-gray-800 px-2 rounded-md">${count}</span>
                             </div>`;
                     }
-
-                    if (Object.keys(info.subBreakdown).length === 0) {
-                        subHTML = `<div class="text-xs text-gray-400 italic px-3 py-2 bg-gray-50 rounded-lg border border-dashed border-gray-200">No parcels processed</div>`;
-                    }
+                    if (!subHTML) subHTML = `<div class="text-xs text-gray-400 italic px-3 py-2 bg-gray-50 rounded-lg border border-dashed border-gray-200">No parcels processed</div>`;
                 }
 
                 let toggleSwitchHTML = '';
-                if (currentMode === 'outward' && parentName !== 'Shiprocket') { 
+                if (currentMode === 'outward' && parentName !== 'Shiprocket') {
                     toggleSwitchHTML = `
                         <label class="relative inline-flex items-center cursor-pointer transform hover:scale-105 transition-transform" onclick="event.stopPropagation()">
-                          <input type="checkbox" class="sr-only peer" 
-                                 ${isChecked ? 'checked' : ''} 
-                                 onchange="toggleCourier('${parentName}', this.checked)">
+                          <input type="checkbox" class="sr-only peer" ${isChecked ? 'checked' : ''} onchange="toggleCourier('${parentName}', this.checked)">
                           <div class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-green-500 shadow-inner"></div>
-                        </label>
-                    `;
+                        </label>`;
                 }
 
-                statsEl.innerHTML += `
+                html += `
                     <div class="border-b border-gray-100 pb-2 text-sm py-1.5 flex flex-col transition-all">
                         <div class="flex justify-between items-center cursor-pointer p-1.5 -mx-1.5 rounded-lg transition-colors group" onclick="toggleAccordion('${safeId}')">
                             <div class="flex items-center space-x-2">
@@ -1182,7 +1443,7 @@
 
             if (bufferAWBs.length > 0) {
                 const bufferListHTML = bufferAWBs.map(awb => `<li class="py-1 border-b border-red-100/50 last:border-0">• ${awb}</li>`).join('');
-                statsEl.innerHTML += `
+                html += `
                     <div class="mt-6 bg-red-50 border border-red-200 rounded-xl p-4 shadow-sm transition-all">
                         <div class="flex items-center space-x-2 mb-2">
                             <span class="text-red-500 text-lg animate-pulse">⚠️</span>
@@ -1192,17 +1453,16 @@
                         <ul class="text-xs font-mono text-red-700 max-h-32 overflow-y-auto bg-white p-2 rounded-lg border border-red-100 shadow-inner">
                             ${bufferListHTML}
                         </ul>
-                    </div>
-                `;
+                    </div>`;
             }
+
+            statsEl.innerHTML = html;
         }
 
         function updateGlobalCounts() {
             const todayStr = getLocalDateKey();
-            const outToday = getMergedData('outward').filter(i => i.dateKey === todayStr).length;
-            const inToday = getMergedData('inward').filter(i => i.dateKey === todayStr).length;
-            document.getElementById('outward-count').innerText = outToday;
-            document.getElementById('inward-count').innerText = inToday;
+            document.getElementById('outward-count').innerText = (dayStore.outward[todayStr] || []).length;
+            document.getElementById('inward-count').innerText = (dayStore.inward[todayStr] || []).length;
         }
 
         function showMessage(msg, colorClass) {
@@ -1210,14 +1470,14 @@
             scanMessage.className = `mt-3 text-sm font-bold h-auto ${colorClass} inline-block transform transition-all duration-200 animate-pop shadow-sm`;
         }
 
-        let globalAudioCtx = null; 
+        // ---------------- AUDIO ----------------
+        let globalAudioCtx = null;
         let audioUnlocked = false;
 
         function unlockAudio() {
             if (audioUnlocked) return;
             const AudioContext = window.AudioContext || window.webkitAudioContext;
             globalAudioCtx = new AudioContext();
-            
             const osc = globalAudioCtx.createOscillator();
             const gain = globalAudioCtx.createGain();
             gain.gain.value = 0;
@@ -1225,7 +1485,6 @@
             gain.connect(globalAudioCtx.destination);
             osc.start(0);
             osc.stop(0.1);
-            
             audioUnlocked = true;
             document.removeEventListener('click', unlockAudio);
             document.removeEventListener('keydown', unlockAudio);
@@ -1237,44 +1496,45 @@
         function playSound(type) {
             if (!audioUnlocked) unlockAudio();
             if (globalAudioCtx.state === 'suspended') globalAudioCtx.resume();
-
             const osc = globalAudioCtx.createOscillator();
             const gain = globalAudioCtx.createGain();
-            osc.connect(gain); 
+            osc.connect(gain);
             gain.connect(globalAudioCtx.destination);
 
             if (type === 'success') {
-                osc.type = 'sine'; 
-                osc.frequency.setValueAtTime(800, globalAudioCtx.currentTime); 
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(800, globalAudioCtx.currentTime);
                 osc.frequency.exponentialRampToValueAtTime(1200, globalAudioCtx.currentTime + 0.1);
-                gain.gain.setValueAtTime(0.2, globalAudioCtx.currentTime); 
+                gain.gain.setValueAtTime(0.2, globalAudioCtx.currentTime);
                 gain.gain.exponentialRampToValueAtTime(0.01, globalAudioCtx.currentTime + 0.1);
-                osc.start(globalAudioCtx.currentTime); 
+                osc.start(globalAudioCtx.currentTime);
                 osc.stop(globalAudioCtx.currentTime + 0.2);
             } else if (type === 'duplicate') {
-                osc.type = 'square'; 
-                osc.frequency.setValueAtTime(350, globalAudioCtx.currentTime); 
+                osc.type = 'square';
+                osc.frequency.setValueAtTime(350, globalAudioCtx.currentTime);
                 osc.frequency.setValueAtTime(250, globalAudioCtx.currentTime + 0.15);
-                gain.gain.setValueAtTime(0.15, globalAudioCtx.currentTime); 
-                gain.gain.setValueAtTime(0.01, globalAudioCtx.currentTime + 0.1); 
-                gain.gain.setValueAtTime(0.15, globalAudioCtx.currentTime + 0.15); 
+                gain.gain.setValueAtTime(0.15, globalAudioCtx.currentTime);
+                gain.gain.setValueAtTime(0.01, globalAudioCtx.currentTime + 0.1);
+                gain.gain.setValueAtTime(0.15, globalAudioCtx.currentTime + 0.15);
                 gain.gain.exponentialRampToValueAtTime(0.01, globalAudioCtx.currentTime + 0.35);
-                osc.start(globalAudioCtx.currentTime); 
+                osc.start(globalAudioCtx.currentTime);
                 osc.stop(globalAudioCtx.currentTime + 0.35);
             } else {
-                osc.type = 'sawtooth'; 
-                osc.frequency.setValueAtTime(260, globalAudioCtx.currentTime); 
+                osc.type = 'sawtooth';
+                osc.frequency.setValueAtTime(260, globalAudioCtx.currentTime);
                 osc.frequency.setValueAtTime(140, globalAudioCtx.currentTime + 0.15);
-                gain.gain.setValueAtTime(0.25, globalAudioCtx.currentTime); 
+                gain.gain.setValueAtTime(0.25, globalAudioCtx.currentTime);
                 gain.gain.exponentialRampToValueAtTime(0.01, globalAudioCtx.currentTime + 0.3);
-                osc.start(globalAudioCtx.currentTime); 
+                osc.start(globalAudioCtx.currentTime);
                 osc.stop(globalAudioCtx.currentTime + 0.3);
             }
         }
 
+        // ---------------- NAVIGATION & CONTROLS ----------------
         window.setMode = (mode) => {
-            currentMode = mode; currentDisplayLimit = 100; 
-            
+            currentMode = mode;
+            currentDisplayLimit = 100;
+
             if (isShiprocketModeActive) {
                 document.body.className = `min-h-screen flex flex-col mode-shiprocket`;
                 currentModeLabel.innerText = mode.toUpperCase() + ' 🚀 (SHIPROCKET)';
@@ -1282,10 +1542,9 @@
                 document.body.className = `min-h-screen flex flex-col mode-${mode}`;
                 currentModeLabel.innerText = mode.toUpperCase();
             }
-            
+
             const outBtn = document.getElementById('btn-outward');
             const inBtn = document.getElementById('btn-inward');
-            
             if (mode === 'outward') {
                 outBtn.className = "flex-1 py-4 text-center font-bold text-lg transition-all duration-200 border-b-4 border-orange-500 bg-orange-50 text-orange-700";
                 inBtn.className = "flex-1 py-4 text-center font-bold text-lg transition-all duration-200 border-b-4 border-transparent text-gray-500 hover:bg-gray-50";
@@ -1293,117 +1552,100 @@
                 inBtn.className = "flex-1 py-4 text-center font-bold text-lg transition-all duration-200 border-b-4 border-blue-500 bg-blue-50 text-blue-700";
                 outBtn.className = "flex-1 py-4 text-center font-bold text-lg transition-all duration-200 border-b-4 border-transparent text-gray-500 hover:bg-gray-50";
             }
-            
-            const sellerContainer = document.getElementById('seller-container');
-            if(mode === 'outward') {
-                sellerContainer.classList.remove('collapsed');
-            } else {
-                sellerContainer.classList.add('collapsed');
-            }
 
+            document.getElementById('seller-container').classList.toggle('collapsed', mode !== 'outward');
             sessionCountEl.innerText = mode === 'outward' ? sessionCountOutward : sessionCountInward;
-            
-            updateUI(); 
+            updateUI();
             awbInput.focus();
         };
 
         window.switchView = (v) => {
             const scanView = document.getElementById('view-scanner');
             const reportView = document.getElementById('view-reports');
-            
             if (v === 'scanner') {
                 reportView.classList.add('hidden');
                 scanView.classList.remove('hidden');
-                scanView.classList.add('view-transition'); 
-                
+                scanView.classList.add('view-transition');
                 document.getElementById('nav-scanner-btn').className = "bg-white text-gray-800 text-sm font-bold px-4 py-2 rounded-lg shadow-sm transition-all duration-200 transform active:scale-95";
                 document.getElementById('nav-reports-btn').className = "bg-white/25 hover:bg-white/30 text-white text-sm font-semibold px-4 py-2 rounded-lg transition-all duration-200 transform active:scale-95";
                 awbInput.focus();
             } else {
                 scanView.classList.add('hidden');
                 reportView.classList.remove('hidden');
-                reportView.classList.add('view-transition'); 
-
+                reportView.classList.add('view-transition');
                 document.getElementById('nav-reports-btn').className = "bg-white text-gray-800 text-sm font-bold px-4 py-2 rounded-lg shadow-sm transition-all duration-200 transform active:scale-95";
                 document.getElementById('nav-scanner-btn').className = "bg-white/25 hover:bg-white/30 text-white text-sm font-semibold px-4 py-2 rounded-lg transition-all duration-200 transform active:scale-95";
             }
         };
 
-        window.resetSessionCount = () => { 
-            if(confirm(`Confirm action: Reset the ${currentMode.toUpperCase()} session tracker to zero?`)) { 
-                if (currentMode === 'outward') { sessionCountOutward = 0; localStorage.setItem('wh_session_outward', 0); } 
+        window.resetSessionCount = () => {
+            if (confirm(`Confirm action: Reset the ${currentMode.toUpperCase()} session tracker to zero?`)) {
+                if (currentMode === 'outward') { sessionCountOutward = 0; localStorage.setItem('wh_session_outward', 0); }
                 else { sessionCountInward = 0; localStorage.setItem('wh_session_inward', 0); }
-                sessionCountEl.innerText = 0; 
+                sessionCountEl.innerText = 0;
                 sessionCountEl.classList.add('animate-pop');
                 setTimeout(() => sessionCountEl.classList.remove('animate-pop'), 200);
             }
         };
 
+        // ---------------- LOOKUP & REPORTS (ZERO-BANDWIDTH WHEN CACHED) ----------------
         document.getElementById('lookup-awb-input').addEventListener('keypress', function(e) {
-            if (e.key === 'Enter') {
-                handleAWBLookup(this.value.trim().toUpperCase());
-            }
+            if (e.key === 'Enter') handleAWBLookup(this.value.trim().toUpperCase());
         });
 
-        async function handleAWBLookup(query) {
-            const card = document.getElementById('lookup-result-card'); 
+        function handleAWBLookup(query) {
+            const card = document.getElementById('lookup-result-card');
             const content = document.getElementById('lookup-result-content');
-            
             if (!query) { card.classList.add('hidden'); return; }
-
-            content.innerHTML = `<p class="text-blue-600 font-bold animate-pulse">⏳ Querying central database...</p>`;
             card.classList.remove('hidden');
-            
-            try {
-                let foundIn = null, record = null;
-                
-                let matchOut = getMergedData('outward').find(item => item.awb === query);
-                if (matchOut) { foundIn = "OUTWARD (Logs)"; record = matchOut; } 
-                else {
-                    let matchIn = getMergedData('inward').find(item => item.awb === query);
-                    if (matchIn) { foundIn = "INWARD (Logs)"; record = matchIn; }
-                }
 
-                if (record) {
-                    const displayCourier = record.courier === 'Flipkart Shadowfax' ? 'Shadowfax' : record.courier;
-                    const displayBadge = record.courier === 'Flipkart Shadowfax' ? 'badge-shadowfax' : record.badgeClass;
-                    content.innerHTML = `<p><strong>Trace Status:</strong> <span class="text-green-600 font-bold">Located in ${foundIn}</span></p><p><strong>AWB Identifier:</strong> <span class="font-mono font-bold text-gray-800">${record.awb}</span></p><p><strong>Platform/Seller:</strong> ${record.seller}</p><p><strong>Logistics Partner:</strong> <span class="px-2 py-0.5 rounded text-xs font-bold ${displayBadge}">${displayCourier}</span></p><p><strong>Timestamp:</strong> ${record.date} at ${record.time}</p>`;
-                } else {
-                    content.innerHTML = `<p class="text-red-500 font-semibold">❌ NO MATCH FOUND: The queried AWB "${query}" does not exist in the database.</p>`;
-                }
-                const cancelledNow = cancelledInfo(query);
-                if (cancelledNow) {
-                    const line = document.createElement('p');
-                    line.className = 'mt-2 font-bold text-white bg-red-600 px-3 py-1 rounded';
-                    line.innerText = '⛔ OMSGuru shows this parcel cancelled (' + (cancelledNow.s || 'Cancelled') + ')' +
-                        (cancelledNow.a ? ', ' + cancelledNow.a : '') + (cancelledNow.o ? ', order ' + cancelledNow.o : '') + '. Keep it aside.';
-                    content.prepend(line);
-                }
-            } catch (error) {
-                console.error("Database query failed:", error);
-                content.innerHTML = `<p class="text-red-500 font-semibold">❌ FATAL ERROR: Network request failed during lookup operations.</p>`;
+            const record = globalAwbHistory.get(query);
+            if (record) {
+                const foundIn = record.mode === 'outward' ? 'OUTWARD (Logs)' : 'INWARD (Logs)';
+                const displayCourier = record.courier === 'Flipkart Shadowfax' ? 'Shadowfax' : record.courier;
+                const displayBadge = record.courier === 'Flipkart Shadowfax' ? 'badge-shadowfax' : getBadgeClass(record.courier, record.badgeClass);
+                content.innerHTML = `<p><strong>Trace Status:</strong> <span class="text-green-600 font-bold">Located in ${foundIn}</span></p><p><strong>AWB Identifier:</strong> <span class="font-mono font-bold text-gray-800">${record.awb}</span></p><p><strong>Platform/Seller:</strong> ${record.seller}</p><p><strong>Logistics Partner:</strong> <span class="px-2 py-0.5 rounded text-xs font-bold ${displayBadge}">${displayCourier}</span></p><p><strong>Timestamp:</strong> ${record.date} at ${record.time}</p>`;
+            } else {
+                content.innerHTML = `<p class="text-red-500 font-semibold">❌ NO MATCH FOUND: The queried AWB "${query}" does not exist in the database.</p>`;
             }
-        };
+
+            const cancelledNow = cancelledInfo(query);
+            if (cancelledNow) {
+                const line = document.createElement('p');
+                line.className = 'mt-2 font-bold text-white bg-red-600 px-3 py-1 rounded';
+                line.innerText = '⛔ OMSGuru shows this parcel cancelled (' + (cancelledNow.s || 'Cancelled') + ')' +
+                    (cancelledNow.a ? ', ' + cancelledNow.a : '') + (cancelledNow.o ? ', order ' + cancelledNow.o : '') + '. Keep it aside.';
+                content.prepend(line);
+            }
+        }
+
+        function triggerCSVDownload(csv, filename) {
+            const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = filename;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(url);
+        }
 
         window.exportCSV = () => {
             const todayStr = getLocalDateKey();
-            let filtered = getMergedData(currentMode).filter(i => i.dateKey === todayStr);
+            const filtered = (dayStore[currentMode][todayStr] || []).slice().sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
             if (filtered.length === 0) { alert('Export Failed: No records available for today.'); return; }
             let csv = "Serial Number,Date,Channel,Courier,AWB,Time,Shiprocket\n";
-            filtered.forEach((i, idx) => { 
+            filtered.forEach((i, idx) => {
                 let isSR = (i.isShiprocket || i.seller === 'Shiprocket') ? 'YES' : 'NO';
-                csv += `${filtered.length - idx},${i.date},${i.seller || 'N/A'},${i.courier},'${i.awb},${i.time},${isSR}\n`; 
+                csv += `${filtered.length - idx},${i.date},${i.seller || 'N/A'},${i.courier},'${i.awb},${i.time},${isSR}\n`;
             });
-            const link = document.createElement("a"); 
-            link.setAttribute("href", encodeURI("data:text/csv;charset=utf-8," + csv)); 
-            link.setAttribute("download", `warehouse_export_${currentMode}_${todayStr}.csv`); 
-            document.body.appendChild(link); link.click(); document.body.removeChild(link);
+            triggerCSVDownload(csv, `warehouse_export_${currentMode}_${todayStr}.csv`);
         };
-        
+
         window.downloadDateRangeReport = async (mode, btnElement) => {
-            const sDate = document.getElementById('filter-start-date').value; 
+            const sDate = document.getElementById('filter-start-date').value;
             const eDate = document.getElementById('filter-end-date').value;
-            
             if (!sDate || !eDate) { alert('Parameter Missing: Please specify both start and end dates.'); return; }
 
             const originalBtnText = btnElement.innerText;
@@ -1411,16 +1653,18 @@
             btnElement.disabled = true;
 
             try {
-                const snapshot = await db.ref(`warehouse/${mode}`).once('value');
-                const allData = flattenFirebaseData(snapshot.val());
+                const todayStr = getLocalDateKey();
+                const cutoffDateKey = getDateKeyOffset(-RETENTION_DAYS);
+                let filtered;
 
-                const start = new Date(sDate); 
-                const end = new Date(eDate); end.setHours(23, 59, 59);
-                
-                let filtered = allData.filter(i => { 
-                    let idt = new Date(i.dateKey); 
-                    return idt >= start && idt <= end; 
-                });
+                // Use local cache (0 Firebase bytes) if requested range is already synced locally
+                if (historicalSyncDone && sDate >= cutoffDateKey && eDate <= todayStr) {
+                    filtered = getMergedData(mode).filter(i => i.dateKey >= sDate && i.dateKey <= eDate);
+                } else {
+                    // Server-side date-key range query — downloads ONLY the requested days
+                    const snapshot = await db.ref(`warehouse/${mode}`).orderByKey().startAt(sDate).endAt(eDate).once('value');
+                    filtered = flattenFirebaseData(snapshot.val()).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+                }
 
                 if (filtered.length === 0) { alert('Query Result Empty: No records found within the specified date parameters.'); return; }
 
@@ -1428,14 +1672,9 @@
                 filtered.forEach((i, idx) => {
                     let isSR = (i.isShiprocket || i.seller === 'Shiprocket') ? 'YES' : 'NO';
                     csv += `${filtered.length - idx},${i.date},${i.seller || 'N/A'},${i.courier},'${i.awb},${i.time},${isSR}\n`;
-                    if (mode === 'inward' && (idx + 1) % 20 === 0 && (idx + 1) !== filtered.length) csv += ",,,,,,,\n"; 
+                    if (mode === 'inward' && (idx + 1) % 20 === 0 && (idx + 1) !== filtered.length) csv += ",,,,,,,\n";
                 });
-                
-                const link = document.createElement("a"); 
-                link.setAttribute("href", encodeURI("data:text/csv;charset=utf-8," + csv)); 
-                link.setAttribute("download", `warehouse_analytics_${mode}_CustomRange.csv`); 
-                document.body.appendChild(link); link.click(); document.body.removeChild(link);
-                
+                triggerCSVDownload(csv, `warehouse_analytics_${mode}_${sDate}_to_${eDate}.csv`);
             } catch (err) {
                 console.error("Report Generation Error:", err);
                 alert("Critical System Error: Failed to fetch report data from the central database.");
@@ -1445,38 +1684,13 @@
             }
         };
 
-        function cleanupOldDatabaseRecords() {
-            const today = new Date();
-            today.setDate(today.getDate() - 15);
-            const cutoffDateKey = getLocalDateKey(today); 
-
-            ['outward', 'inward'].forEach(mode => {
-                db.ref(`warehouse/${mode}`).once('value', snapshot => {
-                    snapshot.forEach(childSnap => {
-                        const recordDateKey = childSnap.key; 
-                        if (recordDateKey < cutoffDateKey) {
-                            db.ref(`warehouse/${mode}/${recordDateKey}`).remove()
-                                .then(() => console.log(`Auto-Deleted 15+ days old data: ${mode} -> ${recordDateKey}`))
-                                .catch(e => console.error("Auto-Delete Error:", e));
-                        }
-                    });
-                });
-            });
-        }
-
-        window.onload = () => { 
-            window.setMode('outward'); 
-            
-            const endDateInput = document.getElementById('filter-end-date'); 
-            const startDateInput = document.getElementById('filter-start-date');
-            const today = new Date(); 
-            const fifteenDaysAgo = new Date(); 
-            fifteenDaysAgo.setDate(today.getDate() - 15);
-            endDateInput.value = getLocalDateKey(today); 
-            startDateInput.value = getLocalDateKey(fifteenDaysAgo);
-
-            cleanupOldDatabaseRecords();
+        // ---------------- BOOTSTRAP ----------------
+        window.onload = () => {
+            window.setMode('outward');
+            document.getElementById('filter-end-date').value = getLocalDateKey();
+            document.getElementById('filter-start-date').value = getDateKeyOffset(-RETENTION_DAYS);
             renderKeptAside();
+            initializeDatabaseSync(false);
         };
     </script>
 </body>
